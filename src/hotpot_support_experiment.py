@@ -364,7 +364,7 @@ def load_hotpot_short_samples(
     distractor_suppression_tag: Optional[str] = None,
     dataset_config: str = "distractor",
 ) -> List[Dict]:
-    ds = load_dataset("hotpot_qa", dataset_config, split="validation")
+    ds = load_dataset("hotpotqa/hotpot_qa", dataset_config, split="validation")
 
     candidates: List[Dict] = []
     for item in ds:

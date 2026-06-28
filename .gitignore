@@ -43,6 +43,7 @@ checkpoints/
 wandb/
 logs/
 *.log
+nc_out/
 
 .cache/
 huggingface/
