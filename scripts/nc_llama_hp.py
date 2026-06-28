@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import os
 import sys
 from collections import Counter
@@ -43,43 +44,60 @@ except ImportError:
     HAS_MPL = False
 
 from neural_collapse.accumulate import DecAccumulator, MeanAccumulator, VarNormAccumulator
+from neural_collapse.kernels import kernel_grid, log_kernel, riesz_kernel
 from neural_collapse.measure import (
     clf_ncc_agreement,
+    distance_norms,
+    interference_grid,
     mean_norms,
     self_duality_error,
+    similarities,
     simplex_etf_error,
     variability_cdnv,
 )
+from neural_collapse.util import symm_reduce
+
+# CSV column order (linguistic-collapse analyze.py naming where applicable)
+METRIC_FIELDS = [
+    "nc1_cdnv",
+    "norms_mean", "norms_var", "norms_log_mean", "norms_log_var",
+    "nc2_etf_error", "interfere_mean", "interfere_var",
+    "log_kern_mean", "log_kern_var",
+    "nc3_dual_error", "simdot_mean", "simdot_var",
+    "simcos_mean", "simcos_var", "dists_mean", "dists_var",
+    "nc4_agree", "nc4_hits", "nc4_misses",
+    "n_classes", "n_samples",
+]
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Per-layer NC1–NC4 on tri-support s⁻")
+    p = argparse.ArgumentParser(
+        description="Per-layer full NC suite (linguistic-collapse metrics)",
+    )
     p.add_argument("--model_name", default="meta-llama/Llama-3.1-8B-Instruct")
     p.add_argument("--dataset", default="hotpot", choices=["hotpot", "2wikimultihop", "musique"])
     p.add_argument(
         "--device", default="cuda:0",
-        help="Torch device. Use CUDA_VISIBLE_DEVICES to pick physical GPU "
-             "(e.g. CUDA_VISIBLE_DEVICES=4 python ... --device cuda:0).",
+        help="Torch device. Use CUDA_VISIBLE_DEVICES to pick physical GPU.",
     )
     p.add_argument("--torch_dtype", default="bfloat16",
                    choices=["float16", "bfloat16", "float32"])
     p.add_argument("--n_pairs", type=int, default=200)
-    p.add_argument("--max_length", type=int, default=0,
-                   help="0 = auto from dataset/model")
+    p.add_argument("--max_length", type=int, default=0)
     p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--min_per_class", type=int, default=5,
-                   help="Drop answer-token classes with fewer than this many examples")
+    p.add_argument("--min_per_class", type=int, default=5)
     p.add_argument("--tile_size", type=int, default=1024)
-    p.add_argument("--tri_jsonl", default="",
-                   help="Optional tri_support_per_pair.jsonl (reuse gold_b + ids)")
+    p.add_argument(
+        "--kernel", default="log", choices=["log", "riesz", "both"],
+        help="GNC2 kernel: log (default, matches -kern log) or riesz or both",
+    )
+    p.add_argument("--tri_jsonl", default="")
     p.add_argument("--out_dir", default="./nc_out/llama_hotpot")
-    p.add_argument("--save_hidden", action="store_true",
-                   help="Also save hidden_states.npz (N,L+1,d) for reuse")
+    p.add_argument("--save_hidden", action="store_true")
     return p.parse_args()
 
 
 def load_triplets(args: argparse.Namespace) -> List[Dict[str, Any]]:
-    """Return dicts with id, prompt (s_minus), gold_a, gold_b."""
     if args.tri_jsonl and os.path.isfile(args.tri_jsonl):
         print(f"Loading tri-support cache: {args.tri_jsonl}")
         responses = load_responses_from_jsonl(args.tri_jsonl)
@@ -136,7 +154,6 @@ def filter_by_min_per_class(
     token_ids: np.ndarray,
     min_per_class: int,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, List[int]]:
-    """Keep rows whose class has >= min_per_class samples; remap labels to 0..K-1."""
     counts = Counter(int(y) for y in Y_contig)
     keep_old = sorted(c for c, n in counts.items() if n >= min_per_class)
     if not keep_old:
@@ -152,14 +169,30 @@ def filter_by_min_per_class(
     return row_mask, Y_f, new_token_ids, class_counts
 
 
+def _tensor_mean_var(x: torch.Tensor) -> Tuple[float, float]:
+    return float(x.mean().item()), float(x.var().item())
+
+
+def _triu_mean_var(grid: torch.Tensor) -> Tuple[float, float]:
+    """Upper-triangle mean/var (matches lib/statistics.triu_stats)."""
+    mean = symm_reduce(grid)
+    var = symm_reduce(grid, lambda row: ((row - mean) ** 2).sum())
+    return float(mean.item()), float(var.item())
+
+
+def _vector_metric_stats(vec: torch.Tensor) -> Tuple[float, float]:
+    return _tensor_mean_var(vec)
+
+
 @torch.no_grad()
 def compute_layer_nc_metrics(
     H_l: torch.Tensor,
     Y: torch.Tensor,
     W: torch.Tensor,
     tile_size: int,
+    kernel_mode: str,
 ) -> Dict[str, float]:
-    """H_l: (N, d), Y: (N,) in [0, K), W: (K, d) lm_head rows for active classes."""
+    """Full linguistic-collapse metric suite for one layer."""
     K, d = W.shape
     N = H_l.shape[0]
     if N < 2 or K < 2:
@@ -173,55 +206,109 @@ def compute_layer_nc_metrics(
     var_accum.accumulate(H_l, Y, M)
     V_norms, _ = var_accum.compute()
 
-    nc1 = float(variability_cdnv(V_norms, M, dist_exp=1.0, tile_size=tile_size))
+    # NC1 (-snr): CDNV with dist_exp=2 as in analyze.py
+    nc1 = float(variability_cdnv(V_norms, M, dist_exp=2.0, tile_size=tile_size))
+
+    # GNC2 / NC2 norms (-nor)
     norms = mean_norms(M, mG)
-    nc2_norms_var = float(norms.var().item())
-    nc2_norms_mean = float(norms.mean().item())
-    nc2_etf = float(simplex_etf_error(M, mG))
+    norms_mean, norms_var = _vector_metric_stats(norms)
+    norms_log = mean_norms(M, mG, [torch.log])
+    norms_log_mean, norms_log_var = _vector_metric_stats(norms_log)
 
+    # NC2 interference (-etf)
+    etf = float(simplex_etf_error(M, mG))
+    intf_grid = interference_grid(M, mG)
+    intf_mean, intf_var = _triu_mean_var(intf_grid)
+
+    # GNC2 kernel (-kern log / riesz)
+    log_grid = kernel_grid(M, mG, log_kernel, tile_size)
+    log_kern_mean, log_kern_var = _triu_mean_var(log_grid)
+    riesz_kern_mean, riesz_kern_var = float("nan"), float("nan")
+    if kernel_mode in ("riesz", "both"):
+        riesz_grid = kernel_grid(M, mG, riesz_kernel, tile_size)
+        riesz_kern_mean, riesz_kern_var = _triu_mean_var(riesz_grid)
+
+    # NC3 duality (-dual)
     W32 = W.to(torch.float32)
-    nc3 = float(self_duality_error(W32, M, mG))
+    dual = float(self_duality_error(W32, M, mG))
+    simdot_mean, simdot_var = _vector_metric_stats(similarities(W32, M, mG))
+    simcos_mean, simcos_var = _vector_metric_stats(similarities(W32, M, mG, cos=True))
+    dists_mean, dists_var = _vector_metric_stats(distance_norms(W32, M, mG))
 
+    # NC4 agreement (-decs)
     dec_accum = DecAccumulator(K, d, device="cpu")
     try:
         dec_accum.create_index(M)
     except Exception:
         pass
     dec_accum.accumulate(H_l, Y, W32, M)
-    nc4 = float(clf_ncc_agreement(dec_accum))
+    nc4_agree = float(clf_ncc_agreement(dec_accum))
+    nc4_hits = float(dec_accum.totals.sum().item())
+    nc4_misses = float((dec_accum.ns_samples - dec_accum.totals).sum().item())
 
-    return {
+    out: Dict[str, float] = {
         "nc1_cdnv": nc1,
-        "nc2_norms_mean": nc2_norms_mean,
-        "nc2_norms_var": nc2_norms_var,
-        "nc2_etf_error": nc2_etf,
-        "nc3_dual_error": nc3,
-        "nc4_agree": nc4,
-        "n_classes": K,
-        "n_samples": N,
+        "norms_mean": norms_mean,
+        "norms_var": norms_var,
+        "norms_log_mean": norms_log_mean,
+        "norms_log_var": norms_log_var,
+        "nc2_etf_error": etf,
+        "interfere_mean": intf_mean,
+        "interfere_var": intf_var,
+        "log_kern_mean": log_kern_mean,
+        "log_kern_var": log_kern_var,
+        "nc3_dual_error": dual,
+        "simdot_mean": simdot_mean,
+        "simdot_var": simdot_var,
+        "simcos_mean": simcos_mean,
+        "simcos_var": simcos_var,
+        "dists_mean": dists_mean,
+        "dists_var": dists_var,
+        "nc4_agree": nc4_agree,
+        "nc4_hits": nc4_hits,
+        "nc4_misses": nc4_misses,
+        "n_classes": float(K),
+        "n_samples": float(N),
     }
+    if kernel_mode in ("riesz", "both"):
+        out["riesz_kern_mean"] = riesz_kern_mean
+        out["riesz_kern_var"] = riesz_kern_var
+
+    return out
 
 
-def plot_nc_curves(rows: List[Dict[str, Any]], out_path: str) -> None:
+def plot_nc_curves(rows: List[Dict[str, Any]], out_path: str, kernel_mode: str) -> None:
     if not HAS_MPL or not rows:
         return
     layers = [r["layer"] for r in rows]
-    fig, axes = plt.subplots(2, 3, figsize=(14, 8), sharex=True)
     panels = [
-        ("nc1_cdnv", "NC1 CDNV", axes[0, 0]),
-        ("nc2_norms_var", "NC2 norms var", axes[0, 1]),
-        ("nc2_etf_error", "NC2 ETF error", axes[0, 2]),
-        ("nc3_dual_error", "NC3 duality error", axes[1, 0]),
-        ("nc4_agree", "NC4 agreement", axes[1, 1]),
+        ("nc1_cdnv", "NC1 CDNV (-snr)"),
+        ("norms_var", "Norms var (-nor)"),
+        ("nc2_etf_error", "ETF error (-etf)"),
+        ("log_kern_var", "Log kernel var (-kern log)"),
+        ("nc3_dual_error", "Duality error (-dual)"),
+        ("nc4_agree", "NC4 agreement (-decs)"),
+        ("simcos_mean", "simcos mean (NC3)"),
     ]
-    for key, title, ax in panels:
-        ax.plot(layers, [r[key] for r in rows], marker="o", ms=3, lw=1.5)
-        ax.set_title(title)
+    if kernel_mode in ("riesz", "both"):
+        panels.insert(4, ("riesz_kern_var", "Riesz kernel var"))
+
+    n = len(panels)
+    ncols = 3
+    nrows = math.ceil(n / ncols)
+    fig, axes = plt.subplots(nrows, ncols, figsize=(14, 3.2 * nrows), sharex=True)
+    axes_flat = np.array(axes).reshape(-1)
+    for i, (key, title) in enumerate(panels):
+        ax = axes_flat[i]
+        vals = [r.get(key, float("nan")) for r in rows]
+        ax.plot(layers, vals, marker="o", ms=3, lw=1.5)
+        ax.set_title(title, fontsize=10)
         ax.grid(True, alpha=0.3)
-    axes[1, 2].axis("off")
-    for ax in axes[1, :2]:
-        ax.set_xlabel("layer")
-    fig.suptitle("Neural collapse vs layer (answer_token, s⁻)")
+        if i >= (nrows - 1) * ncols:
+            ax.set_xlabel("layer")
+    for j in range(len(panels), len(axes_flat)):
+        axes_flat[j].axis("off")
+    fig.suptitle("Neural collapse suite vs layer (answer_token, s⁻)")
     fig.tight_layout()
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     fig.savefig(out_path, dpi=150)
@@ -234,8 +321,7 @@ def main() -> None:
 
     if args.device.startswith("cuda") and not torch.cuda.is_available():
         raise RuntimeError(
-            f"Requested {args.device} but CUDA is unavailable. "
-            "Set CUDA_VISIBLE_DEVICES and use a GPU machine."
+            f"Requested {args.device} but CUDA is unavailable."
         )
 
     triplets = load_triplets(args)
@@ -263,7 +349,7 @@ def main() -> None:
     model.eval()
 
     n_layers = len(find_decoder_layers(model))
-    lm_head_w = find_lm_head(model).weight.detach().cpu()
+    lm_head_w = find_lm_head(model).weight.detach().cpu().to(torch.float32)
 
     H_list: List[np.ndarray] = []
     b_div_raw: List[int] = []
@@ -311,7 +397,7 @@ def main() -> None:
         f"N={H_stack.shape[0]}, K={len(token_ids_kept)} classes"
     )
 
-    W = lm_head_w[token_ids_kept].to(torch.float32)
+    W = lm_head_w[token_ids_kept]
 
     if args.save_hidden:
         np.savez_compressed(
@@ -322,32 +408,44 @@ def main() -> None:
             ids=np.array(valid_ids)[row_mask],
         )
 
+    fieldnames = ["layer"] + METRIC_FIELDS
+    if args.kernel in ("riesz", "both"):
+        fieldnames = fieldnames + ["riesz_kern_mean", "riesz_kern_var"]
+
     per_layer: List[Dict[str, Any]] = []
+    Y_t = torch.from_numpy(Y)
     for ell in tqdm(range(H_stack.shape[1]), desc="NC metrics"):
         metrics = compute_layer_nc_metrics(
             torch.from_numpy(H_stack[:, ell, :]),
-            torch.from_numpy(Y),
+            Y_t,
             W,
             args.tile_size,
+            args.kernel,
         )
         metrics["layer"] = ell
         per_layer.append(metrics)
 
-    fieldnames = [
-        "layer", "nc1_cdnv", "nc2_norms_mean", "nc2_norms_var", "nc2_etf_error",
-        "nc3_dual_error", "nc4_agree", "n_classes", "n_samples",
-    ]
     csv_path = os.path.join(args.out_dir, "nc_per_layer.csv")
     with open(csv_path, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
         for row in per_layer:
-            writer.writerow({k: row[k] for k in fieldnames})
+            writer.writerow({k: row.get(k, "") for k in fieldnames})
 
+    scalar_keys = [k for k in fieldnames if k != "layer"]
     summary = {
         "model_name": args.model_name,
         "dataset": args.dataset,
         "class_mode": "answer_token",
+        "kernel": args.kernel,
+        "metrics": {
+            "NC1": "nc1_cdnv (-snr)",
+            "GNC2_norms": "norms_mean/var, norms_log_mean/var (-nor)",
+            "NC2_etf": "nc2_etf_error, interfere_mean/var (-etf)",
+            "GNC2_kernel": "log_kern_mean/var (-kern log)",
+            "NC3": "nc3_dual_error, simdot/simcos/dists (-dual)",
+            "NC4": "nc4_agree, nc4_hits, nc4_misses (-decs)",
+        },
         "n_pairs_requested": args.n_pairs,
         "n_examples_used": int(H_stack.shape[0]),
         "n_classes": int(len(token_ids_kept)),
@@ -358,19 +456,19 @@ def main() -> None:
             "median": float(np.median(class_counts)),
         },
         "final_layer": int(H_stack.shape[1] - 1),
-        "final": {k: per_layer[-1][k] for k in fieldnames if k != "layer"},
+        "final": {k: per_layer[-1].get(k) for k in scalar_keys},
         "peak_nc1_layer": int(max(per_layer, key=lambda r: r["nc1_cdnv"])["layer"]),
-        "peak_nc1_cdnv": float(max(r["nc1_cdnv"] for r in per_layer)),
     }
     json_path = os.path.join(args.out_dir, "nc_summary.json")
     with open(json_path, "w") as f:
         json.dump(summary, f, indent=2)
 
     fig_path = os.path.join(args.out_dir, "fig_nc_layers.png")
-    plot_nc_curves(per_layer, fig_path)
+    plot_nc_curves(per_layer, fig_path, args.kernel)
 
     print(f"\nDone. Wrote:\n  {csv_path}\n  {json_path}\n  {fig_path}")
 
 
 if __name__ == "__main__":
     main()
+
