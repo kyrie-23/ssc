@@ -9,7 +9,7 @@ import math
 import os
 import sys
 from collections import Counter
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -27,6 +27,8 @@ from tri_support_construction import build_tri_support_triplets
 from evidence_knowledge_competition import (
     rebuild_triplet_with_explicit_gold_b,
     load_responses_from_jsonl,
+    classify_pair,
+    greedy_response,
 )
 from ekc_circuit_utils import (
     candidate_first_div_token_ids,
@@ -57,7 +59,7 @@ from neural_collapse.measure import (
 )
 from neural_collapse.util import symm_reduce
 
-# CSV column order (linguistic-collapse analyze.py naming where applicable)
+# CSV column order
 METRIC_FIELDS = [
     "nc1_cdnv",
     "norms_mean", "norms_var", "norms_log_mean", "norms_log_var",
@@ -91,10 +93,50 @@ def parse_args() -> argparse.Namespace:
         "--kernel", default="log", choices=["log", "riesz", "both"],
         help="GNC2 kernel: log (default, matches -kern log) or riesz or both",
     )
-    p.add_argument("--tri_jsonl", default="")
+    p.add_argument(
+        "--class_mode", default="answer_token",
+        choices=["answer_token", "behavioral"],
+        help="answer_token: Y=b_div token id (NC1–NC4). "
+             "behavioral: Y=0 F_N flip / 1 C stick-to-a (NC1–NC2 only).",
+    )
+    p.add_argument("--gen_max_tokens", type=int, default=32,
+                   help="Greedy decode length for behavioral labeling when "
+                        "responses are not in --tri_jsonl")
+    p.add_argument("--tri_jsonl", default="",
+                   help="Recommended for behavioral mode (cached s+/s-/s0 responses)")
     p.add_argument("--out_dir", default="./nc_out/llama_hotpot")
+    p.add_argument(
+        "--label_shuffle", action="store_true",
+        help="Permute class labels before NC metrics (null control; uses --seed). "
+             "Writes nc_per_layer_shuffled.csv and nc_summary_shuffled.json.",
+    )
     p.add_argument("--save_hidden", action="store_true")
     return p.parse_args()
+
+
+def _trip_record(
+    trip_id: str,
+    trip: Dict[str, Any],
+    responses: Optional[Dict[str, str]] = None,
+) -> Optional[Dict[str, Any]]:
+    sm = trip.get("s_minus") or {}
+    sp = trip.get("s_plus") or {}
+    sn = trip.get("s_null") or {}
+    if not sm.get("prompt"):
+        return None
+    rec: Dict[str, Any] = {
+        "id": str(trip_id),
+        "prompt": sm["prompt"],
+        "prompt_plus": sp.get("prompt", ""),
+        "prompt_null": sn.get("prompt", ""),
+        "gold_a": trip.get("gold_a", ""),
+        "gold_b": trip.get("gold_b", ""),
+    }
+    if responses:
+        rec["p_response"] = responses.get("p_response", "")
+        rec["m_response"] = responses.get("m_response", "")
+        rec["s0_response"] = responses.get("s0_response", "")
+    return rec
 
 
 def load_triplets(args: argparse.Namespace) -> List[Dict[str, Any]]:
@@ -118,14 +160,9 @@ def load_triplets(args: argparse.Namespace) -> List[Dict[str, Any]]:
             trip = rebuild_triplet_with_explicit_gold_b(raw, gb)
             if trip is None:
                 continue
-            out.append({
-                "id": str(sid),
-                "prompt": trip["s_minus"]["prompt"],
-                "gold_a": trip["gold_a"],
-                "gold_b": trip["gold_b"],
-            })
+            out.append(_trip_record(str(sid), trip, resp))
         print(f"  rebuilt {len(out)} triplets from jsonl")
-        return out
+        return [r for r in out if r is not None]
 
     print(f"Building tri-support from {args.dataset} (target n={args.n_pairs})...")
     raw = load_samples(
@@ -139,21 +176,16 @@ def load_triplets(args: argparse.Namespace) -> List[Dict[str, Any]]:
         sm = t.get("s_minus")
         if not sm or not sm.get("prompt"):
             continue
-        out.append({
-            "id": str(t.get("id", len(out))),
-            "prompt": sm["prompt"],
-            "gold_a": t.get("gold_a", ""),
-            "gold_b": t.get("gold_b", ""),
-        })
+        out.append(_trip_record(str(t.get("id", len(out))), t))
     print(f"  built {len(out)} triplets")
-    return out
+    return [r for r in out if r is not None]
 
 
 def filter_by_min_per_class(
     Y_contig: np.ndarray,
-    token_ids: np.ndarray,
+    token_ids: Optional[np.ndarray],
     min_per_class: int,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, List[int]]:
+) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], List[int]]:
     counts = Counter(int(y) for y in Y_contig)
     keep_old = sorted(c for c, n in counts.items() if n >= min_per_class)
     if not keep_old:
@@ -162,11 +194,43 @@ def filter_by_min_per_class(
             f"(max count={max(counts.values()) if counts else 0})"
         )
     old_to_new = {c: i for i, c in enumerate(keep_old)}
-    new_token_ids = np.array([int(token_ids[c]) for c in keep_old], dtype=np.int64)
+    new_token_ids = None
+    if token_ids is not None:
+        new_token_ids = np.array([int(token_ids[c]) for c in keep_old], dtype=np.int64)
     row_mask = np.array([int(y) in old_to_new for y in Y_contig], dtype=bool)
     Y_f = np.array([old_to_new[int(y)] for y in Y_contig[row_mask]], dtype=np.int64)
     class_counts = [counts[c] for c in keep_old]
     return row_mask, Y_f, new_token_ids, class_counts
+
+
+BEHAVIORAL_LABELS = {"F_N": 0, "C": 1}
+
+
+def behavioral_label(
+    trip: Dict[str, Any],
+    model,
+    tokenizer,
+    device: str,
+    gen_max_tokens: int,
+) -> Optional[int]:
+    """Return 0 (F_N) or 1 (C); None if O or missing prompts."""
+    if all(k in trip for k in ("p_response", "m_response", "s0_response")):
+        p_resp = trip["p_response"]
+        m_resp = trip["m_response"]
+        s0_resp = trip["s0_response"]
+    else:
+        pp = trip.get("prompt_plus", "")
+        pm = trip.get("prompt", "")
+        pn = trip.get("prompt_null", "")
+        if not (pp and pm and pn):
+            return None
+        p_resp = greedy_response(model, tokenizer, pp, device, gen_max_tokens)
+        m_resp = greedy_response(model, tokenizer, pm, device, gen_max_tokens)
+        s0_resp = greedy_response(model, tokenizer, pn, device, gen_max_tokens)
+    group = classify_pair(
+        p_resp, m_resp, s0_resp, trip["gold_a"], trip["gold_b"],
+    )
+    return BEHAVIORAL_LABELS.get(group)
 
 
 def _tensor_mean_var(x: torch.Tensor) -> Tuple[float, float]:
@@ -174,7 +238,7 @@ def _tensor_mean_var(x: torch.Tensor) -> Tuple[float, float]:
 
 
 def _triu_mean_var(grid: torch.Tensor) -> Tuple[float, float]:
-    """Upper-triangle mean/var (matches lib/statistics.triu_stats)."""
+    """Upper-triangle mean/var (matches lib/statistics.triu_stats)"""
     mean = symm_reduce(grid)
     var = symm_reduce(grid, lambda row: ((row - mean) ** 2).sum())
     return float(mean.item()), float(var.item())
@@ -188,12 +252,13 @@ def _vector_metric_stats(vec: torch.Tensor) -> Tuple[float, float]:
 def compute_layer_nc_metrics(
     H_l: torch.Tensor,
     Y: torch.Tensor,
-    W: torch.Tensor,
+    W: Optional[torch.Tensor],
     tile_size: int,
     kernel_mode: str,
 ) -> Dict[str, float]:
-    """Full linguistic-collapse metric suite for one layer."""
-    K, d = W.shape
+    """Full linguistic-collapse metric suite for one layer"""
+    K = int(Y.max().item()) + 1 if Y.numel() else 0
+    d = H_l.shape[1]
     N = H_l.shape[0]
     if N < 2 or K < 2:
         raise ValueError(f"Need N>=2 and K>=2 for NC metrics; got N={N}, K={K}")
@@ -228,23 +293,26 @@ def compute_layer_nc_metrics(
         riesz_grid = kernel_grid(M, mG, riesz_kernel, tile_size)
         riesz_kern_mean, riesz_kern_var = _triu_mean_var(riesz_grid)
 
-    # NC3 duality (-dual)
-    W32 = W.to(torch.float32)
-    dual = float(self_duality_error(W32, M, mG))
-    simdot_mean, simdot_var = _vector_metric_stats(similarities(W32, M, mG))
-    simcos_mean, simcos_var = _vector_metric_stats(similarities(W32, M, mG, cos=True))
-    dists_mean, dists_var = _vector_metric_stats(distance_norms(W32, M, mG))
+    nan = float("nan")
+    if W is None:
+        dual = simdot_mean = simdot_var = simcos_mean = simcos_var = nan
+        dists_mean = dists_var = nc4_agree = nc4_hits = nc4_misses = nan
+    else:
+        W32 = W.to(torch.float32)
+        dual = float(self_duality_error(W32, M, mG))
+        simdot_mean, simdot_var = _vector_metric_stats(similarities(W32, M, mG))
+        simcos_mean, simcos_var = _vector_metric_stats(similarities(W32, M, mG, cos=True))
+        dists_mean, dists_var = _vector_metric_stats(distance_norms(W32, M, mG))
 
-    # NC4 agreement (-decs)
-    dec_accum = DecAccumulator(K, d, device="cpu")
-    try:
-        dec_accum.create_index(M)
-    except Exception:
-        pass
-    dec_accum.accumulate(H_l, Y, W32, M)
-    nc4_agree = float(clf_ncc_agreement(dec_accum))
-    nc4_hits = float(dec_accum.totals.sum().item())
-    nc4_misses = float((dec_accum.ns_samples - dec_accum.totals).sum().item())
+        dec_accum = DecAccumulator(K, d, device="cpu")
+        try:
+            dec_accum.create_index(M)
+        except Exception:
+            pass
+        dec_accum.accumulate(H_l, Y, W32, M)
+        nc4_agree = float(clf_ncc_agreement(dec_accum))
+        nc4_hits = float(dec_accum.totals.sum().item())
+        nc4_misses = float((dec_accum.ns_samples - dec_accum.totals).sum().item())
 
     out: Dict[str, float] = {
         "nc1_cdnv": nc1,
@@ -277,10 +345,19 @@ def compute_layer_nc_metrics(
     return out
 
 
-def plot_nc_curves(rows: List[Dict[str, Any]], out_path: str, kernel_mode: str) -> None:
+def plot_nc_curves(
+    rows: List[Dict[str, Any]],
+    out_path: str,
+    kernel_mode: str,
+    class_mode: str,
+) -> None:
     if not HAS_MPL or not rows:
         return
     layers = [r["layer"] for r in rows]
+    L = max(layers) if layers else 1
+    if L == 0:
+        L = 1
+    depth = [ell / L for ell in layers]
     panels = [
         ("nc1_cdnv", "NC1 CDNV (-snr)"),
         ("norms_var", "Norms var (-nor)"),
@@ -301,14 +378,14 @@ def plot_nc_curves(rows: List[Dict[str, Any]], out_path: str, kernel_mode: str) 
     for i, (key, title) in enumerate(panels):
         ax = axes_flat[i]
         vals = [r.get(key, float("nan")) for r in rows]
-        ax.plot(layers, vals, marker="o", ms=3, lw=1.5)
+        ax.plot(depth, vals, marker="o", ms=3, lw=1.5)
         ax.set_title(title, fontsize=10)
         ax.grid(True, alpha=0.3)
         if i >= (nrows - 1) * ncols:
-            ax.set_xlabel("layer")
+            ax.set_xlabel("layer / L")
     for j in range(len(panels), len(axes_flat)):
         axes_flat[j].axis("off")
-    fig.suptitle("Neural collapse suite vs layer (answer_token, s⁻)")
+    fig.suptitle(f"Neural collapse suite vs layer ({class_mode}, s⁻)")
     fig.tight_layout()
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     fig.savefig(out_path, dpi=150)
@@ -352,60 +429,95 @@ def main() -> None:
     lm_head_w = find_lm_head(model).weight.detach().cpu().to(torch.float32)
 
     H_list: List[np.ndarray] = []
-    b_div_raw: List[int] = []
+    label_raw: List[int] = []
     valid_ids: List[str] = []
 
-    for trip in tqdm(triplets, desc="forward s_minus"):
-        try:
-            _, b_div, _ = candidate_first_div_token_ids(
-                tokenizer, trip["gold_a"], trip["gold_b"],
+    desc = "forward s_minus" if args.class_mode == "answer_token" else "label+forward"
+    for trip in tqdm(triplets, desc=desc):
+        if args.class_mode == "behavioral":
+            y = behavioral_label(
+                trip, model, tokenizer, args.device, args.gen_max_tokens,
             )
-        except Exception:
-            b_div = -1
-        if b_div < 0:
-            continue
+            if y is None:
+                continue
+        else:
+            try:
+                _, b_div, _ = candidate_first_div_token_ids(
+                    tokenizer, trip["gold_a"], trip["gold_b"],
+                )
+            except Exception:
+                b_div = -1
+            if b_div < 0:
+                continue
+            y = int(b_div)
+
         H = capture_readout_hidden_states(
             model, tokenizer, trip["prompt"], max_length, args.device,
         )
         if H is None or H.shape[0] != n_layers + 1:
             continue
         H_list.append(H)
-        b_div_raw.append(int(b_div))
+        label_raw.append(y)
         valid_ids.append(trip["id"])
 
     if len(H_list) < 10:
         raise RuntimeError(f"Too few valid forwards: {len(H_list)}")
 
     H_stack = np.stack(H_list, axis=0).astype(np.float32)
-    b_div_arr = np.array(b_div_raw, dtype=np.int64)
+    label_arr = np.array(label_raw, dtype=np.int64)
     print(
         f"Captured N={H_stack.shape[0]}, layers={H_stack.shape[1]}, "
         f"d={H_stack.shape[2]}"
     )
 
-    uniq_toks = sorted(set(b_div_arr.tolist()))
-    tok_to_cls = {t: i for i, t in enumerate(uniq_toks)}
-    Y_sparse = np.array([tok_to_cls[t] for t in b_div_arr], dtype=np.int64)
-    token_id_table = np.array(uniq_toks, dtype=np.int64)
+    token_ids_kept: Optional[np.ndarray] = None
+    if args.class_mode == "behavioral":
+        Y_sparse = label_arr
+        print(
+            f"Behavioral groups before filter: "
+            f"F_N={int((Y_sparse == 0).sum())}, C={int((Y_sparse == 1).sum())}"
+        )
+    else:
+        uniq_toks = sorted(set(label_arr.tolist()))
+        tok_to_cls = {t: i for i, t in enumerate(uniq_toks)}
+        Y_sparse = np.array([tok_to_cls[t] for t in label_arr], dtype=np.int64)
+        token_ids_kept = np.array(uniq_toks, dtype=np.int64)
 
     row_mask, Y, token_ids_kept, class_counts = filter_by_min_per_class(
-        Y_sparse, token_id_table, args.min_per_class,
+        Y_sparse, token_ids_kept, args.min_per_class,
     )
     H_stack = H_stack[row_mask]
     print(
         f"After min_per_class>={args.min_per_class}: "
-        f"N={H_stack.shape[0]}, K={len(token_ids_kept)} classes"
+        f"N={H_stack.shape[0]}, K={len(class_counts)} classes"
     )
 
-    W = lm_head_w[token_ids_kept]
+    if args.label_shuffle:
+        rng = np.random.default_rng(args.seed)
+        Y_eval = rng.permutation(Y)
+        print(f"Label shuffle: permuted Y (seed={args.seed}) for NC null control")
+    else:
+        Y_eval = Y
+
+    W: Optional[torch.Tensor] = None
+    if args.class_mode == "answer_token":
+        assert token_ids_kept is not None
+        W = lm_head_w[token_ids_kept]
+    else:
+        print("Behavioral mode: NC3/NC4 omitted (no token-aligned classifier rows).")
 
     if args.save_hidden:
+        hidden_payload: Dict[str, Any] = {
+            "H": H_stack,
+            "Y": Y,
+            "ids": np.array(valid_ids)[row_mask],
+            "class_mode": np.array(args.class_mode),
+        }
+        if token_ids_kept is not None:
+            hidden_payload["token_ids"] = token_ids_kept
         np.savez_compressed(
             os.path.join(args.out_dir, "hidden_states.npz"),
-            H=H_stack,
-            Y=Y,
-            token_ids=token_ids_kept,
-            ids=np.array(valid_ids)[row_mask],
+            **hidden_payload,
         )
 
     fieldnames = ["layer"] + METRIC_FIELDS
@@ -413,7 +525,7 @@ def main() -> None:
         fieldnames = fieldnames + ["riesz_kern_mean", "riesz_kern_var"]
 
     per_layer: List[Dict[str, Any]] = []
-    Y_t = torch.from_numpy(Y)
+    Y_t = torch.from_numpy(Y_eval)
     for ell in tqdm(range(H_stack.shape[1]), desc="NC metrics"):
         metrics = compute_layer_nc_metrics(
             torch.from_numpy(H_stack[:, ell, :]),
@@ -425,7 +537,8 @@ def main() -> None:
         metrics["layer"] = ell
         per_layer.append(metrics)
 
-    csv_path = os.path.join(args.out_dir, "nc_per_layer.csv")
+    out_suffix = "_shuffled" if args.label_shuffle else ""
+    csv_path = os.path.join(args.out_dir, f"nc_per_layer{out_suffix}.csv")
     with open(csv_path, "w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
@@ -436,19 +549,18 @@ def main() -> None:
     summary = {
         "model_name": args.model_name,
         "dataset": args.dataset,
-        "class_mode": "answer_token",
+        "class_mode": args.class_mode,
+        "label_shuffle": args.label_shuffle,
         "kernel": args.kernel,
         "metrics": {
             "NC1": "nc1_cdnv (-snr)",
             "GNC2_norms": "norms_mean/var, norms_log_mean/var (-nor)",
             "NC2_etf": "nc2_etf_error, interfere_mean/var (-etf)",
             "GNC2_kernel": "log_kern_mean/var (-kern log)",
-            "NC3": "nc3_dual_error, simdot/simcos/dists (-dual)",
-            "NC4": "nc4_agree, nc4_hits, nc4_misses (-decs)",
         },
         "n_pairs_requested": args.n_pairs,
         "n_examples_used": int(H_stack.shape[0]),
-        "n_classes": int(len(token_ids_kept)),
+        "n_classes": int(len(class_counts)),
         "min_per_class": args.min_per_class,
         "class_counts": {
             "min": int(min(class_counts)),
@@ -459,16 +571,27 @@ def main() -> None:
         "final": {k: per_layer[-1].get(k) for k in scalar_keys},
         "peak_nc1_layer": int(max(per_layer, key=lambda r: r["nc1_cdnv"])["layer"]),
     }
-    json_path = os.path.join(args.out_dir, "nc_summary.json")
+    if args.class_mode == "answer_token":
+        summary["metrics"]["NC3"] = "nc3_dual_error, simdot/simcos/dists (-dual)"
+        summary["metrics"]["NC4"] = "nc4_agree, nc4_hits, nc4_misses (-decs)"
+    else:
+        summary["behavioral_labels"] = {"0": "F_N", "1": "C"}
+        summary["nc3_nc4"] = "omitted (behavioral labels lack lm_head rows)"
+        summary["class_counts"]["F_N"] = int(class_counts[0]) if len(class_counts) > 0 else 0
+        summary["class_counts"]["C"] = int(class_counts[1]) if len(class_counts) > 1 else 0
+    if args.label_shuffle:
+        summary["shuffle_seed"] = args.seed
+    json_path = os.path.join(args.out_dir, f"nc_summary{out_suffix}.json")
     with open(json_path, "w") as f:
         json.dump(summary, f, indent=2)
 
-    fig_path = os.path.join(args.out_dir, "fig_nc_layers.png")
-    plot_nc_curves(per_layer, fig_path, args.kernel)
+    fig_path = os.path.join(args.out_dir, f"fig_nc_layers{out_suffix}.png")
+    plot_title = args.class_mode + (" (label shuffle)" if args.label_shuffle else "")
+    plot_nc_curves(per_layer, fig_path, args.kernel, plot_title)
 
     print(f"\nDone. Wrote:\n  {csv_path}\n  {json_path}\n  {fig_path}")
 
 
 if __name__ == "__main__":
     main()
-
+    
