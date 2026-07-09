@@ -62,6 +62,7 @@ from neural_collapse.util import symm_reduce
 # CSV column order
 METRIC_FIELDS = [
     "nc1_cdnv",
+    "vci",
     "norms_mean", "norms_var", "norms_log_mean", "norms_log_var",
     "nc2_etf_error", "interfere_mean", "interfere_var",
     "log_kern_mean", "log_kern_var",
@@ -108,7 +109,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--label_shuffle", action="store_true",
         help="Permute class labels before NC metrics (null control; uses --seed). "
-             "Writes nc_per_layer_shuffled.csv and nc_summary_shuffled.json.",
+             "Also writes nc_per_layer.csv (true labels) for same-run comparison.",
     )
     p.add_argument("--save_hidden", action="store_true")
     return p.parse_args()
@@ -248,6 +249,114 @@ def _vector_metric_stats(vec: torch.Tensor) -> Tuple[float, float]:
     return _tensor_mean_var(vec)
 
 
+def compute_vci(H: np.ndarray, Y: np.ndarray, sv_eps: float = 1e-10) -> float:
+    """Variability Collapse Index (Xu & Liu, ICML 2023).
+
+    VCI = 1 - Tr[Σ_T^† Σ_B] / rank(Σ_B), with covariances as in Eq. 1–3:
+      Σ_W = (1/N) Σ_k Σ_{i∈k} (h_{k,i}-μ_k)(h_{k,i}-μ_k)^T
+      Σ_B = (1/K) Σ_k (μ_k-μ_G)(μ_k-μ_G)^T
+      Σ_T = (1/N) Σ_{k,i} (h_{k,i}-μ_G)(h_{k,i}-μ_G)^T
+
+    Uses rank(Σ_B) = min(d, K-1) per the paper. O(N^2 d) via thin SVD (N ≪ d).
+    """
+    H = np.asarray(H, dtype=np.float64)
+    Y = np.asarray(Y, dtype=np.int64).reshape(-1)
+    N, d = H.shape
+    K = int(Y.max()) + 1 if Y.size else 0
+    if K < 2 or N < 2:
+        return float("nan")
+
+    rank_b = min(d, K - 1)
+    if rank_b <= 0:
+        return float("nan")
+
+    mu_g = H.mean(axis=0)
+    class_means = np.empty((K, d), dtype=np.float64)
+    for k in range(K):
+        mask = Y == k
+        if not np.any(mask):
+            return float("nan")
+        class_means[k] = H[mask].mean(axis=0)
+
+    # Tr[Σ_T^† Σ_B] with Σ_T = H_c^T H_c / N, Σ_B = M_c^T M_c / K
+    H_c = H - mu_g
+    _, s, vt = np.linalg.svd(H_c, full_matrices=False)
+    s2 = s * s
+    if s2.size == 0:
+        return float("nan")
+    thresh = sv_eps * float(s2.max())
+    inv_s2 = np.where(s2 > thresh, 1.0 / s2, 0.0)
+
+    M_c = class_means - mu_g
+    mv = M_c @ vt.T
+    trace = (N / K) * float(np.sum(inv_s2 * np.sum(mv * mv, axis=0)))
+    return float(1.0 - trace / rank_b)
+
+
+def _run_nc_per_layer(
+    H_stack: np.ndarray,
+    Y: np.ndarray,
+    W: Optional[torch.Tensor],
+    tile_size: int,
+    kernel_mode: str,
+) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    Y_t = torch.from_numpy(Y)
+    for ell in tqdm(range(H_stack.shape[1]), desc="NC metrics"):
+        metrics = compute_layer_nc_metrics(
+            torch.from_numpy(H_stack[:, ell, :]),
+            Y_t,
+            W,
+            tile_size,
+            kernel_mode,
+        )
+        metrics["layer"] = ell
+        rows.append(metrics)
+    return rows
+
+
+def _class_mean_separation(H_l: np.ndarray, Y: np.ndarray) -> float:
+    """L2 distance between class means (K=2 diagnostic; NaN if K!=2)."""
+    K = int(Y.max()) + 1 if Y.size else 0
+    if K != 2:
+        return float("nan")
+    m0 = H_l[Y == 0].mean(axis=0)
+    m1 = H_l[Y == 1].mean(axis=0)
+    return float(np.linalg.norm(m1 - m0))
+
+
+def _shuffle_metric_comparison(
+    real: List[Dict[str, Any]],
+    shuffled: List[Dict[str, Any]],
+    key: str,
+) -> Dict[str, float]:
+    r = np.array([row[key] for row in real], dtype=np.float64)
+    s = np.array([row[key] for row in shuffled], dtype=np.float64)
+    delta = np.abs(r - s)
+    corr = float(np.corrcoef(r, s)[0, 1]) if len(r) > 1 else float("nan")
+    return {
+        "mean_abs_delta": float(delta.mean()),
+        "max_abs_delta": float(delta.max()),
+        "final_real": float(r[-1]),
+        "final_shuffled": float(s[-1]),
+        "curve_correlation": corr,
+    }
+
+
+def _shuffle_nc1_comparison(
+    real: List[Dict[str, Any]],
+    shuffled: List[Dict[str, Any]],
+) -> Dict[str, float]:
+    out = _shuffle_metric_comparison(real, shuffled, "nc1_cdnv")
+    return {
+        "mean_abs_nc1_delta": out["mean_abs_delta"],
+        "max_abs_nc1_delta": out["max_abs_delta"],
+        "final_nc1_real": out["final_real"],
+        "final_nc1_shuffled": out["final_shuffled"],
+        "nc1_curve_correlation": out["curve_correlation"],
+    }
+
+
 @torch.no_grad()
 def compute_layer_nc_metrics(
     H_l: torch.Tensor,
@@ -273,6 +382,7 @@ def compute_layer_nc_metrics(
 
     # NC1 (-snr): CDNV with dist_exp=2 as in analyze.py
     nc1 = float(variability_cdnv(V_norms, M, dist_exp=2.0, tile_size=tile_size))
+    vci = compute_vci(H_l.cpu().numpy(), Y.cpu().numpy())
 
     # GNC2 / NC2 norms (-nor)
     norms = mean_norms(M, mG)
@@ -316,6 +426,7 @@ def compute_layer_nc_metrics(
 
     out: Dict[str, float] = {
         "nc1_cdnv": nc1,
+        "vci": vci,
         "norms_mean": norms_mean,
         "norms_var": norms_var,
         "norms_log_mean": norms_log_mean,
@@ -360,6 +471,7 @@ def plot_nc_curves(
     depth = [ell / L for ell in layers]
     panels = [
         ("nc1_cdnv", "NC1 CDNV (-snr)"),
+        ("vci", "VCI (Xu & Liu)"),
         ("norms_var", "Norms var (-nor)"),
         ("nc2_etf_error", "ETF error (-etf)"),
         ("log_kern_var", "Log kernel var (-kern log)"),
@@ -524,18 +636,15 @@ def main() -> None:
     if args.kernel in ("riesz", "both"):
         fieldnames = fieldnames + ["riesz_kern_mean", "riesz_kern_var"]
 
-    per_layer: List[Dict[str, Any]] = []
-    Y_t = torch.from_numpy(Y_eval)
-    for ell in tqdm(range(H_stack.shape[1]), desc="NC metrics"):
-        metrics = compute_layer_nc_metrics(
-            torch.from_numpy(H_stack[:, ell, :]),
-            Y_t,
-            W,
-            args.tile_size,
-            args.kernel,
+    per_layer_real = _run_nc_per_layer(
+        H_stack, Y, W, args.tile_size, args.kernel,
+    )
+    if args.label_shuffle:
+        per_layer = _run_nc_per_layer(
+            H_stack, Y_eval, W, args.tile_size, args.kernel,
         )
-        metrics["layer"] = ell
-        per_layer.append(metrics)
+    else:
+        per_layer = per_layer_real
 
     out_suffix = "_shuffled" if args.label_shuffle else ""
     csv_path = os.path.join(args.out_dir, f"nc_per_layer{out_suffix}.csv")
@@ -544,6 +653,14 @@ def main() -> None:
         writer.writeheader()
         for row in per_layer:
             writer.writerow({k: row.get(k, "") for k in fieldnames})
+
+    if args.label_shuffle:
+        real_csv = os.path.join(args.out_dir, "nc_per_layer.csv")
+        with open(real_csv, "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
+            writer.writeheader()
+            for row in per_layer_real:
+                writer.writerow({k: row.get(k, "") for k in fieldnames})
 
     scalar_keys = [k for k in fieldnames if k != "layer"]
     summary = {
@@ -554,6 +671,7 @@ def main() -> None:
         "kernel": args.kernel,
         "metrics": {
             "NC1": "nc1_cdnv (-snr)",
+            "VCI": "vci (Xu & Liu ICML 2023; lower = more collapsed)",
             "GNC2_norms": "norms_mean/var, norms_log_mean/var (-nor)",
             "NC2_etf": "nc2_etf_error, interfere_mean/var (-etf)",
             "GNC2_kernel": "log_kern_mean/var (-kern log)",
@@ -581,6 +699,26 @@ def main() -> None:
         summary["class_counts"]["C"] = int(class_counts[1]) if len(class_counts) > 1 else 0
     if args.label_shuffle:
         summary["shuffle_seed"] = args.seed
+        final_ell = H_stack.shape[1] - 1
+        summary["shuffle_comparison"] = _shuffle_nc1_comparison(
+            per_layer_real, per_layer,
+        )
+        summary["shuffle_comparison"]["vci"] = _shuffle_metric_comparison(
+            per_layer_real, per_layer, "vci",
+        )
+        summary["shuffle_comparison"]["final_class_mean_sep_real"] = _class_mean_separation(
+            H_stack[:, final_ell, :], Y,
+        )
+        summary["shuffle_comparison"]["final_class_mean_sep_shuffled"] = (
+            _class_mean_separation(H_stack[:, final_ell, :], Y_eval)
+        )
+        print(
+            "Shuffle vs true NC1: "
+            f"mean|Δ|={summary['shuffle_comparison']['mean_abs_nc1_delta']:.4g}, "
+            f"max|Δ|={summary['shuffle_comparison']['max_abs_nc1_delta']:.4g}, "
+            f"curve r={summary['shuffle_comparison']['nc1_curve_correlation']:.4f}; "
+            f"VCI mean|Δ|={summary['shuffle_comparison']['vci']['mean_abs_delta']:.4g}"
+        )
     json_path = os.path.join(args.out_dir, f"nc_summary{out_suffix}.json")
     with open(json_path, "w") as f:
         json.dump(summary, f, indent=2)
@@ -594,4 +732,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-    
