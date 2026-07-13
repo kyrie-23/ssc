@@ -98,7 +98,8 @@ def parse_args() -> argparse.Namespace:
         "--class_mode", default="answer_token",
         choices=["answer_token", "behavioral"],
         help="answer_token: Y=b_div token id (NC1–NC4). "
-             "behavioral: Y=0 F_N flip / 1 C stick-to-a (NC1–NC2 only).",
+             "behavioral: Y=0 F_N flip / 1 C stick-to-a (NC1–NC2 only); "
+             "metrics on s⁻, s⁺, and s₀ hidden states.",
     )
     p.add_argument("--gen_max_tokens", type=int, default=32,
                    help="Greedy decode length for behavioral labeling when "
@@ -205,6 +206,15 @@ def filter_by_min_per_class(
 
 
 BEHAVIORAL_LABELS = {"F_N": 0, "C": 1}
+
+# Tri-support prompt variants for behavioral-mode NC (hidden states at readout).
+SUPPORT_VARIANTS: List[Tuple[str, str]] = [
+    ("s_minus", "prompt"),
+    ("s_plus", "prompt_plus"),
+    ("s_null", "prompt_null"),
+]
+SUPPORT_DISPLAY = {"s_minus": "s⁻", "s_plus": "s⁺", "s_null": "s₀"}
+SUPPORT_COLORS = {"s_minus": "C0", "s_plus": "C1", "s_null": "C2"}
 
 
 def behavioral_label(
@@ -457,14 +467,17 @@ def compute_layer_nc_metrics(
 
 
 def plot_nc_curves(
-    rows: List[Dict[str, Any]],
+    rows_by_variant: Dict[str, List[Dict[str, Any]]],
     out_path: str,
     kernel_mode: str,
     class_mode: str,
 ) -> None:
-    if not HAS_MPL or not rows:
+    if not HAS_MPL or not rows_by_variant:
         return
-    layers = [r["layer"] for r in rows]
+    first_rows = next(iter(rows_by_variant.values()))
+    if not first_rows:
+        return
+    layers = [r["layer"] for r in first_rows]
     L = max(layers) if layers else 1
     if L == 0:
         L = 1
@@ -487,17 +500,35 @@ def plot_nc_curves(
     nrows = math.ceil(n / ncols)
     fig, axes = plt.subplots(nrows, ncols, figsize=(14, 3.2 * nrows), sharex=True)
     axes_flat = np.array(axes).reshape(-1)
+    variant_order = [v for v, _ in SUPPORT_VARIANTS if v in rows_by_variant]
+    if not variant_order:
+        variant_order = list(rows_by_variant.keys())
     for i, (key, title) in enumerate(panels):
         ax = axes_flat[i]
-        vals = [r.get(key, float("nan")) for r in rows]
-        ax.plot(depth, vals, marker="o", ms=3, lw=1.5)
+        for variant in variant_order:
+            rows = rows_by_variant[variant]
+            vals = [r.get(key, float("nan")) for r in rows]
+            ax.plot(
+                depth, vals,
+                marker="o", ms=3, lw=1.5,
+                color=SUPPORT_COLORS.get(variant),
+                label=SUPPORT_DISPLAY.get(variant, variant),
+            )
         ax.set_title(title, fontsize=10)
         ax.grid(True, alpha=0.3)
+        if len(variant_order) > 1:
+            ax.legend(fontsize=7, loc="best")
         if i >= (nrows - 1) * ncols:
             ax.set_xlabel("layer / L")
     for j in range(len(panels), len(axes_flat)):
         axes_flat[j].axis("off")
-    fig.suptitle(f"Neural collapse suite vs layer ({class_mode}, s⁻)")
+    if len(variant_order) > 1:
+        support_note = ", ".join(
+            SUPPORT_DISPLAY.get(v, v) for v in variant_order
+        )
+    else:
+        support_note = SUPPORT_DISPLAY.get(variant_order[0], variant_order[0])
+    fig.suptitle(f"Neural collapse suite vs layer ({class_mode}, {support_note})")
     fig.tight_layout()
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     fig.savefig(out_path, dpi=150)
@@ -540,11 +571,19 @@ def main() -> None:
     n_layers = len(find_decoder_layers(model))
     lm_head_w = find_lm_head(model).weight.detach().cpu().to(torch.float32)
 
-    H_list: List[np.ndarray] = []
+    H_lists: Dict[str, List[np.ndarray]] = {}
     label_raw: List[int] = []
     valid_ids: List[str] = []
 
-    desc = "forward s_minus" if args.class_mode == "answer_token" else "label+forward"
+    if args.class_mode == "behavioral":
+        variants = SUPPORT_VARIANTS
+        H_lists = {v: [] for v, _ in variants}
+        desc = "label+forward (s⁻/s⁺/s₀)"
+    else:
+        variants = [("s_minus", "prompt")]
+        H_lists = {"s_minus": []}
+        desc = "forward s_minus"
+
     for trip in tqdm(triplets, desc=desc):
         if args.class_mode == "behavioral":
             y = behavioral_label(
@@ -563,24 +602,46 @@ def main() -> None:
                 continue
             y = int(b_div)
 
-        H = capture_readout_hidden_states(
-            model, tokenizer, trip["prompt"], max_length, args.device,
-        )
-        if H is None or H.shape[0] != n_layers + 1:
+        captured: Dict[str, np.ndarray] = {}
+        ok = True
+        for variant, prompt_key in variants:
+            prompt = trip.get(prompt_key, "")
+            if not prompt:
+                ok = False
+                break
+            H = capture_readout_hidden_states(
+                model, tokenizer, prompt, max_length, args.device,
+            )
+            if H is None or H.shape[0] != n_layers + 1:
+                ok = False
+                break
+            captured[variant] = H
+        if not ok:
             continue
-        H_list.append(H)
+
+        for variant, _ in variants:
+            H_lists[variant].append(captured[variant])
         label_raw.append(y)
         valid_ids.append(trip["id"])
 
-    if len(H_list) < 10:
-        raise RuntimeError(f"Too few valid forwards: {len(H_list)}")
+    if not label_raw:
+        raise RuntimeError("Too few valid forwards: 0")
 
-    H_stack = np.stack(H_list, axis=0).astype(np.float32)
+    n_valid = len(label_raw)
+    if n_valid < 10:
+        raise RuntimeError(f"Too few valid forwards: {n_valid}")
+
+    H_stacks: Dict[str, np.ndarray] = {
+        v: np.stack(H_lists[v], axis=0).astype(np.float32) for v in H_lists
+    }
     label_arr = np.array(label_raw, dtype=np.int64)
+    ref_stack = next(iter(H_stacks.values()))
     print(
-        f"Captured N={H_stack.shape[0]}, layers={H_stack.shape[1]}, "
-        f"d={H_stack.shape[2]}"
+        f"Captured N={ref_stack.shape[0]}, layers={ref_stack.shape[1]}, "
+        f"d={ref_stack.shape[2]}"
     )
+    if len(H_stacks) > 1:
+        print(f"  support variants: {', '.join(H_stacks)}")
 
     token_ids_kept: Optional[np.ndarray] = None
     if args.class_mode == "behavioral":
@@ -598,7 +659,8 @@ def main() -> None:
     row_mask, Y, token_ids_kept, class_counts = filter_by_min_per_class(
         Y_sparse, token_ids_kept, args.min_per_class,
     )
-    H_stack = H_stack[row_mask]
+    H_stacks = {v: H_stacks[v][row_mask] for v in H_stacks}
+    H_stack = H_stacks["s_minus"]
     print(
         f"After min_per_class>={args.min_per_class}: "
         f"N={H_stack.shape[0]}, K={len(class_counts)} classes"
@@ -620,11 +682,12 @@ def main() -> None:
 
     if args.save_hidden:
         hidden_payload: Dict[str, Any] = {
-            "H": H_stack,
             "Y": Y,
             "ids": np.array(valid_ids)[row_mask],
             "class_mode": np.array(args.class_mode),
         }
+        for variant, stack in H_stacks.items():
+            hidden_payload[f"H_{variant}"] = stack
         if token_ids_kept is not None:
             hidden_payload["token_ids"] = token_ids_kept
         np.savez_compressed(
@@ -636,31 +699,47 @@ def main() -> None:
     if args.kernel in ("riesz", "both"):
         fieldnames = fieldnames + ["riesz_kern_mean", "riesz_kern_var"]
 
-    per_layer_real = _run_nc_per_layer(
-        H_stack, Y, W, args.tile_size, args.kernel,
-    )
-    if args.label_shuffle:
-        per_layer = _run_nc_per_layer(
-            H_stack, Y_eval, W, args.tile_size, args.kernel,
+    per_layer_by_variant: Dict[str, List[Dict[str, Any]]] = {}
+    per_layer_real_by_variant: Dict[str, List[Dict[str, Any]]] = {}
+    for variant, stack in H_stacks.items():
+        per_layer_real = _run_nc_per_layer(
+            stack, Y, W, args.tile_size, args.kernel,
         )
-    else:
-        per_layer = per_layer_real
+        per_layer_real_by_variant[variant] = per_layer_real
+        if args.label_shuffle:
+            per_layer_by_variant[variant] = _run_nc_per_layer(
+                stack, Y_eval, W, args.tile_size, args.kernel,
+            )
+        else:
+            per_layer_by_variant[variant] = per_layer_real
+
+    per_layer = per_layer_by_variant["s_minus"]
+    per_layer_real = per_layer_real_by_variant["s_minus"]
 
     out_suffix = "_shuffled" if args.label_shuffle else ""
-    csv_path = os.path.join(args.out_dir, f"nc_per_layer{out_suffix}.csv")
-    with open(csv_path, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
-        writer.writeheader()
-        for row in per_layer:
-            writer.writerow({k: row.get(k, "") for k in fieldnames})
-
-    if args.label_shuffle:
-        real_csv = os.path.join(args.out_dir, "nc_per_layer.csv")
-        with open(real_csv, "w", newline="") as f:
+    csv_paths: List[str] = []
+    for variant, rows in per_layer_by_variant.items():
+        suffix = out_suffix
+        if len(per_layer_by_variant) > 1:
+            suffix = f"_{variant}{suffix}"
+        csv_path = os.path.join(args.out_dir, f"nc_per_layer{suffix}.csv")
+        with open(csv_path, "w", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
             writer.writeheader()
-            for row in per_layer_real:
+            for row in rows:
                 writer.writerow({k: row.get(k, "") for k in fieldnames})
+        csv_paths.append(csv_path)
+    csv_path = csv_paths[0]
+
+    if args.label_shuffle:
+        for variant, rows in per_layer_real_by_variant.items():
+            suffix = f"_{variant}" if len(per_layer_real_by_variant) > 1 else ""
+            real_csv = os.path.join(args.out_dir, f"nc_per_layer{suffix}.csv")
+            with open(real_csv, "w", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
+                writer.writeheader()
+                for row in rows:
+                    writer.writerow({k: row.get(k, "") for k in fieldnames})
 
     scalar_keys = [k for k in fieldnames if k != "layer"]
     summary = {
@@ -689,6 +768,17 @@ def main() -> None:
         "final": {k: per_layer[-1].get(k) for k in scalar_keys},
         "peak_nc1_layer": int(max(per_layer, key=lambda r: r["nc1_cdnv"])["layer"]),
     }
+    if len(per_layer_by_variant) > 1:
+        summary["support_variants"] = list(per_layer_by_variant.keys())
+        summary["by_support"] = {}
+        for variant, rows in per_layer_by_variant.items():
+            summary["by_support"][variant] = {
+                "display": SUPPORT_DISPLAY.get(variant, variant),
+                "final": {k: rows[-1].get(k) for k in scalar_keys},
+                "peak_nc1_layer": int(
+                    max(rows, key=lambda r: r["nc1_cdnv"])["layer"]
+                ),
+            }
     if args.class_mode == "answer_token":
         summary["metrics"]["NC3"] = "nc3_dual_error, simdot/simcos/dists (-dual)"
         summary["metrics"]["NC4"] = "nc4_agree, nc4_hits, nc4_misses (-decs)"
@@ -725,9 +815,13 @@ def main() -> None:
 
     fig_path = os.path.join(args.out_dir, f"fig_nc_layers{out_suffix}.png")
     plot_title = args.class_mode + (" (label shuffle)" if args.label_shuffle else "")
-    plot_nc_curves(per_layer, fig_path, args.kernel, plot_title)
+    plot_nc_curves(per_layer_by_variant, fig_path, args.kernel, plot_title)
 
-    print(f"\nDone. Wrote:\n  {csv_path}\n  {json_path}\n  {fig_path}")
+    print(f"\nDone. Wrote:")
+    for p in csv_paths:
+        print(f"  {p}")
+    print(f"  {json_path}")
+    print(f"  {fig_path}")
 
 
 if __name__ == "__main__":
