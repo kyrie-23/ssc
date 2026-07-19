@@ -482,8 +482,11 @@ def plot_nc_curves(
     if L == 0:
         L = 1
     depth = [ell / L for ell in layers]
+    # Last half of layers (inclusive), used by the NC1 log inset panel.
+    half_start = (max(layers) + 1) // 2
     panels = [
         ("nc1_cdnv", "NC1 CDNV (-snr)"),
+        ("nc1_cdnv_log_half", f"NC1 CDNV layers ≥{half_start} (log)"),
         ("vci", "VCI (Xu & Liu)"),
         ("norms_var", "Norms var (-nor)"),
         ("nc2_etf_error", "ETF error (-etf)"),
@@ -493,7 +496,7 @@ def plot_nc_curves(
         ("simcos_mean", "simcos mean (NC3)"),
     ]
     if kernel_mode in ("riesz", "both"):
-        panels.insert(4, ("riesz_kern_var", "Riesz kernel var"))
+        panels.insert(5, ("riesz_kern_var", "Riesz kernel var"))
 
     n = len(panels)
     ncols = 3
@@ -505,17 +508,30 @@ def plot_nc_curves(
         variant_order = list(rows_by_variant.keys())
     for i, (key, title) in enumerate(panels):
         ax = axes_flat[i]
+        log_half = key == "nc1_cdnv_log_half"
+        metric_key = "nc1_cdnv" if log_half else key
         for variant in variant_order:
             rows = rows_by_variant[variant]
-            vals = [r.get(key, float("nan")) for r in rows]
+            xs: List[float] = []
+            ys: List[float] = []
+            for ell, d, row in zip(layers, depth, rows):
+                if log_half and int(ell) < half_start:
+                    continue
+                v = float(row.get(metric_key, float("nan")))
+                if log_half and (not math.isfinite(v) or v <= 0):
+                    continue
+                xs.append(d)
+                ys.append(v)
             ax.plot(
-                depth, vals,
+                xs, ys,
                 marker="o", ms=3, lw=1.5,
                 color=SUPPORT_COLORS.get(variant),
                 label=SUPPORT_DISPLAY.get(variant, variant),
             )
+        if log_half:
+            ax.set_yscale("log")
         ax.set_title(title, fontsize=10)
-        ax.grid(True, alpha=0.3)
+        ax.grid(True, alpha=0.3, which="both" if log_half else "major")
         if len(variant_order) > 1:
             ax.legend(fontsize=7, loc="best")
         if i >= (nrows - 1) * ncols:
