@@ -32,15 +32,33 @@ Datasets (downloaded automatically):
 - HotpotQA (`hotpot_qa/distractor`)
 - 2WikiMultihopQA (`framolfese/2WikiMultihopQA`)
 - MuSiQue (`bdsaglam/musique`)
+- CounterFact (`counterfact`)
+- Knowledge Conflict / ConflictQA (`knowledge_conflict`, default file:
+  `conflictQA-popQA-qwen7b.json`)
 
 ## Reproducing Results
 
 ### Step 0: Tri-Support Construction + EKC Matrix
 
 ```bash
-# Constructs s+/s-/s0 prompts and computes per-layer EKC signals
+# Constructs s+/s-/s0 prompts, retention baselines, EKC signals, trajectories
 cd src
 bash ../sh/run_pipeline.sh 0 1 2   # GPU IDs for qwen/llama/mistral
+```
+
+### CounterFact + Knowledge Conflict Full SSC
+
+```bash
+# Full reproduction on the two knowledge-conflict datasets.
+bash sh/run_counterfact_knowledge_conflict_ssc.sh 0 1 2
+
+# Common fast smoke run:
+MODELS="qwen" DATASETS="counterfact" N_PAIRS=50 N_PAIRS_LAYER=30 N_PAIRS_EKC=30 \
+STAGES="tri layer ekc traj" bash sh/run_counterfact_knowledge_conflict_ssc.sh 0
+
+# Optional local data overrides:
+export SSC_COUNTERFACT_PATH=/path/to/counterfact.json
+export SSC_CONFLICTQA_FILE=conflictQA-popQA-qwen7b.json
 ```
 
 ### Step 1: Logit Lens + Linear Margin Lens
@@ -70,4 +88,3 @@ bash ../sh/run_bridging_dose.sh 0 1 2
 # V_l^ev = mean(h^{s-} - h^{s0}) and dose-response with causal axis
 bash ../sh/run_evidence_direction.sh 0 1 2
 ```
-

@@ -46,3 +46,4 @@ logs/
 
 .cache/
 huggingface/
+*.pdf

@@ -512,19 +512,40 @@ def build_tri_support_triplet(
     n_support = len(support_rows)
 
     # ── pick gold_b ────────────────────────────────────────────────────────
+    # Single-hop conflict benchmarks (CounterFact / ConflictQA) already carry
+    # the intended contextual counter-answer. Prefer it over sampling from the
+    # corpus pool so s- tests the benchmark's own conflict pair.
     banned: set = {_norm_loose(gold_a)}
-    # Also ban any string that already appears prominently elsewhere.
-    gold_b: Optional[str] = pool.sample_counter_answer(
-        rng=rng, a=gold_a, banned=banned,
+    explicit_b = str(
+        raw.get("counter_answer")
+        or raw.get("gold_b")
+        or raw.get("target_new")
+        or ""
+    ).strip()
+    gold_b: Optional[str] = (
+        explicit_b
+        if explicit_b and _norm_loose(explicit_b) not in banned
+        else None
     )
+    # Also ban any string that already appears prominently elsewhere.
+    if gold_b is None:
+        gold_b = pool.sample_counter_answer(
+            rng=rng, a=gold_a, banned=banned,
+        )
 
-    method = "A_rewrite"
+    method = "A_rewrite_explicit_b" if explicit_b and gold_b == explicit_b else "A_rewrite"
     new_support_rows: Optional[List[Dict[str, Any]]] = None
     if gold_b is not None:
         new_support_rows = _method_a_rewrite(support_rows, gold_a, gold_b)
 
     # Method B fallback: swap an entire same-type same-hop chain from another sample.
     if new_support_rows is None:
+        if method == "A_rewrite_explicit_b":
+            return {
+                "id": sid,
+                "construction_method": "skip",
+                "skip_reason": "explicit_counter_answer_rewrite_failed",
+            }
         swap = _method_b_swap(rng, support_rows, gold_a, pool, banned)
         if swap is None:
             return {

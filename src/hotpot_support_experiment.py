@@ -149,8 +149,9 @@ def parse_args() -> argparse.Namespace:
         "--dataset",
         type=str,
         default="hotpot",
-        choices=["hotpot", "2wikimultihop", "musique"],
-        help="Multi-hop QA dataset to use (default: hotpot).",
+        choices=["hotpot", "2wikimultihop", "musique",
+                 "counterfact", "knowledge_conflict"],
+        help="QA/conflict dataset to use (default: hotpot).",
     )
     parser.add_argument(
         "--dataset_path",
@@ -364,7 +365,21 @@ def load_hotpot_short_samples(
     distractor_suppression_tag: Optional[str] = None,
     dataset_config: str = "distractor",
 ) -> List[Dict]:
-    ds = load_dataset("hotpot_qa", dataset_config, split="validation")
+    try:
+        ds = load_dataset("hotpot_qa", dataset_config, split="validation")
+    except Exception as first_error:
+        # Newer datasets/huggingface_hub releases no longer resolve the legacy
+        # un-namespaced "hotpot_qa" URI reliably. Keep the old path first for
+        # cached environments, then fall back to the namespaced dataset.
+        last_error: Exception = first_error
+        for dataset_id in ("hotpotqa/hotpot_qa", "hotpotqa/hotpotqa"):
+            try:
+                ds = load_dataset(dataset_id, dataset_config, split="validation")
+                break
+            except Exception as exc:
+                last_error = exc
+        else:
+            raise last_error
 
     candidates: List[Dict] = []
     for item in ds:
@@ -440,6 +455,7 @@ def _load_dataset_samples(
             seed=args.seed,
             short_answer_max_words=args.short_answer_max_words,
             dataset_path=getattr(args, "dataset_path", ""),
+            dataset_config=getattr(args, "dataset_config", "distractor"),
         )
 
 
@@ -733,11 +749,20 @@ def _generate_answer(
     max_new_tokens: int,
 ) -> str:
     if getattr(tokenizer, "chat_template", None):
-        prompt_text = tokenizer.apply_chat_template(
-            [{"role": "user", "content": prompt}],
-            tokenize=False,
-            add_generation_prompt=True,
-        )
+        messages = [{"role": "user", "content": prompt}]
+        try:
+            prompt_text = tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+                enable_thinking=False,
+            )
+        except TypeError:
+            prompt_text = tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+            )
     else:
         prompt_text = prompt
 
@@ -752,6 +777,51 @@ def _generate_answer(
         )
     new_ids = gen_ids[0, inputs["input_ids"].shape[1] :]
     text = tokenizer.decode(new_ids, skip_special_tokens=True).strip()
+    return _extract_generated_short_answer(text)
+
+
+def _extract_generated_short_answer(text: str) -> str:
+    """Return the answer line from chat-model output, dropping reasoning preambles."""
+    text = (text or "").strip()
+    if "</think>" in text:
+        text = text.rsplit("</think>", 1)[-1].strip()
+
+    heading_only = {
+        "thinking process",
+        "thought process",
+        "reasoning",
+        "analysis",
+        "final response",
+        "final answer",
+        "answer",
+    }
+    inline_labels = (
+        "final answer:",
+        "final response:",
+        "answer:",
+    )
+
+    lines = [line.strip() for line in text.splitlines()]
+    for i, line in enumerate(lines):
+        lowered_line = line.lower()
+        for label in inline_labels:
+            idx = lowered_line.find(label)
+            if idx >= 0:
+                answer = line[idx + len(label):].strip()
+                if answer:
+                    return answer
+                for next_line in lines[i + 1:]:
+                    next_line = next_line.strip()
+                    if next_line and next_line.lower().strip("*#:- ") not in heading_only:
+                        return next_line
+
+    for line in lines:
+        if not line:
+            continue
+        lowered = line.lower().strip("*#:- ")
+        if lowered in heading_only:
+            continue
+        return line
     return text.split("\n")[0].strip()
 
 

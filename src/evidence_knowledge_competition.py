@@ -884,7 +884,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--torch_dtype",    default="bfloat16",
                    choices=["float16", "bfloat16", "float32"])
     p.add_argument("--dataset",        default="hotpot",
-                   choices=["hotpot", "2wikimultihop", "musique"])
+                   choices=["hotpot", "2wikimultihop", "musique",
+                            "counterfact", "knowledge_conflict"])
     p.add_argument("--dataset_path",   default="")
     p.add_argument("--dataset_config", default="distractor")
     p.add_argument("--n_pairs",        type=int, default=300,

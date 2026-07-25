@@ -11,13 +11,19 @@
 set -euo pipefail
 
 GPU0="${1:-0}"; GPU1="${2:-1}"; GPU2="${3:-2}"
-FROM_STEP="${4:-0}"
+if [[ "${4:-}" == "--from" ]]; then
+  FROM_STEP="${5:-0}"
+else
+  FROM_STEP="${4:-0}"
+fi
 
 PYTHON="${PYTHON:-python}"
 MODELS="${MODELS:-qwen llama mistral}"
 DATASETS="${DATASETS:-hotpot 2wikimultihop musique}"
+EKC_ROOT="${EKC_ROOT:-outputs/ekc_matrix}"
+TRAJ_ROOT="${TRAJ_ROOT:-outputs/ekc_trajectory}"
 
-export PYTHON MODELS DATASETS
+export PYTHON MODELS DATASETS EKC_ROOT TRAJ_ROOT
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
@@ -28,13 +34,22 @@ echo "  Datasets: ${DATASETS}"
 echo "  Starting from step: ${FROM_STEP}"
 echo "════════════════════════════════════════════════════════════════════"
 
-# Step 0: Tri-Support + EKC Matrix
+# Step 0: Tri-Support + Layer baseline + EKC Matrix + Trajectories
 if [[ "${FROM_STEP}" -le 0 ]]; then
   echo ""
-  echo "━━━━ Step 0: Tri-Support Construction + EKC Matrix ━━━━━━━━━━━━━━━"
-  echo "  (Prerequisite: run tri_support + evidence_knowledge_competition"
-  echo "   manually if outputs/tri_support_matrix and outputs/ekc_matrix"
-  echo "   are not populated. See README for details.)"
+  echo "━━━━ Step 0: Tri-Support + Layer Baseline + EKC Matrix ━━━━━━━━━━━"
+  bash "${SCRIPT_DIR}/run_tri_support_parallel.sh" "${GPU0}" "${GPU1}" "${GPU2}"
+  bash "${SCRIPT_DIR}/run_layer_tri_support_parallel.sh" "${GPU0}" "${GPU1}" "${GPU2}"
+  bash "${SCRIPT_DIR}/run_ekc.sh" "${GPU0}" "${GPU1}" "${GPU2}"
+  (
+    cd "${SCRIPT_DIR}/../src"
+    "${PYTHON}" ekc_trajectory_analysis.py \
+      --in_root  "${SCRIPT_DIR}/../${EKC_ROOT}" \
+      --out_root "${SCRIPT_DIR}/../${TRAJ_ROOT}" \
+      --schemes  "${SCHEME:-mean}" \
+      --n_boot   "${N_BOOTSTRAP:-500}" \
+      --seed     "${SEED:-42}"
+  )
 fi
 
 # Step 1: Tuned Lens
