@@ -782,7 +782,9 @@ def plot_tau_down_analysis(
         else:
             data_by_bin.append(np.array([]))
             labels_for_bp.append(f"{b}\nn=0")
-    bp = ax.boxplot(data_by_bin, labels=labels_for_bp, patch_artist=True)
+    bp = ax.boxplot(data_by_bin, patch_artist=True)
+    ax.set_xticks(range(1, len(labels_for_bp) + 1))
+    ax.set_xticklabels(labels_for_bp)
     for patch, b in zip(bp["boxes"], bins):
         patch.set_facecolor(_BIN_COLORS.get(b, "gray"))
         patch.set_alpha(0.5)

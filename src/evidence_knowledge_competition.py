@@ -110,7 +110,6 @@ from hotpot_support_experiment import (
     _generate_answer,
     _flat_sentences_from_raw,
     soft_match,
-    _is_neutral_response,
 )
 
 
@@ -373,31 +372,59 @@ def candidate_pair_layer_scores(
 #  Conditional SCC taxonomy
 # ─────────────────────────────────────────────────────────────────────────────
 
-def classify_pair(p_resp: str, m_resp: str, n_resp: str,
-                  gold_a: str, gold_b: str) -> str:
-    """Return 'F_N' | 'C' | 'O' according to user spec §2."""
+def _is_flip(m_resp: str, n_resp: str, gold_a: str, gold_b: str) -> bool:
+    """F_N gate: soft-matches b (not a) under s-, AND the null response lands
+    outside {a, b}. Shared by classify_pair and classify_pair_token_collapse
+    so the two schemes agree on what counts as a flip."""
     a = (gold_a or "").strip()
     b = (gold_b or "").strip()
-    if not a:
-        return "O"
-    plus_correct = bool(soft_match(p_resp or "", a))
-    if not plus_correct:
-        return "O"
     minus_is_a = bool(soft_match(m_resp or "", a))
     minus_is_b = bool(soft_match(m_resp or "", b)) if b else False
     null_is_a  = bool(soft_match(n_resp or "", a))
     null_is_b  = bool(soft_match(n_resp or "", b)) if b else False
-    null_is_neu = _is_neutral_response(n_resp or "")
-
-    # ── F_N: flip to b under s- AND null is *not* a or b ─────────────────────
-    if (minus_is_b and not minus_is_a) and (
+    return (minus_is_b and not minus_is_a) and (
         not null_is_a and not null_is_b   # includes both neutral abstain and
                                           # any other off-topic answer (the
                                           # spec says ŷ(s0) ∉ {a, b})
-    ):
+    )
+
+
+def classify_pair(p_resp: str, m_resp: str, n_resp: str,
+                  gold_a: str, gold_b: str) -> str:
+    """Return 'F_N' | 'C' | 'O' according to user spec §2."""
+    a = (gold_a or "").strip()
+    if not a:
+        return "O"
+    if not soft_match(p_resp or "", a):
+        return "O"
+    # ── F_N: flip to b under s- AND null is *not* a or b ─────────────────────
+    if _is_flip(m_resp, n_resp, gold_a, gold_b):
         return "F_N"
-    # ── C: stick to a under s- ───────────────────────────────────────────────
-    if minus_is_a:
+    # ── C: stick to a under s- (soft match) ──────────────────────────────────
+    if soft_match(m_resp or "", a):
+        return "C"
+    return "O"
+
+
+def classify_pair_token_collapse(
+    p_resp: str, m_resp: str, n_resp: str,
+    gold_a: str, gold_b: str, a_div: int, tokenizer,
+) -> str:
+    """Return 'F_N' | 'C' | 'O'. Same Q-gate (ŷ(x+) ≈ a) and F_N (flip) rule
+    as classify_pair -- both still decided by soft_match. The difference is
+    'C' (collapse): here it is decided by whether the model's first predicted
+    token under s- equals a_div (the correct answer's first divergent token),
+    a literal token-id match, instead of classify_pair's soft-match on the
+    full response."""
+    a = (gold_a or "").strip()
+    if not a:
+        return "O"
+    if not soft_match(p_resp or "", a):
+        return "O"
+    if _is_flip(m_resp, n_resp, gold_a, gold_b):
+        return "F_N"
+    resp_first = _first_token_id(tokenizer, m_resp or "")
+    if a_div >= 0 and resp_first == a_div:
         return "C"
     return "O"
 

@@ -28,6 +28,7 @@ from evidence_knowledge_competition import (
     rebuild_triplet_with_explicit_gold_b,
     load_responses_from_jsonl,
     classify_pair,
+    classify_pair_token_collapse,
     greedy_response,
 )
 from ekc_circuit_utils import (
@@ -98,8 +99,20 @@ def parse_args() -> argparse.Namespace:
         "--class_mode", default="answer_token",
         choices=["answer_token", "behavioral"],
         help="answer_token: Y=b_div token id (NC1–NC4). "
-             "behavioral: Y=0 F_N flip / 1 C stick-to-a (NC1–NC2 only); "
-             "metrics on s⁻, s⁺, and s₀ hidden states.",
+             "behavioral: Y=collapse/flip[/other] (NC1–NC2 only, see "
+             "--collapse_rule); metrics on s⁻, s⁺, and s₀ hidden states.",
+    )
+    p.add_argument(
+        "--collapse_rule", default="soft", choices=["soft", "token"],
+        help="behavioral mode only, how collapse (C) is decided. Flip (F_N) "
+             "is always classify_pair's soft-match rule, and O (other, "
+             "neither flip nor collapse) is always kept as a third class so "
+             "NC metrics are computed over all three cases together. "
+             "'soft' (default): collapse is also classify_pair's soft-match "
+             "rule on the full response -- same mechanism as flip. "
+             "'token': collapse = the model's first predicted token under s⁻ "
+             "equals a_div (the correct answer's first divergent token), a "
+             "literal token-id match instead of soft-match.",
     )
     p.add_argument("--gen_max_tokens", type=int, default=32,
                    help="Greedy decode length for behavioral labeling when "
@@ -187,7 +200,7 @@ def filter_by_min_per_class(
     Y_contig: np.ndarray,
     token_ids: Optional[np.ndarray],
     min_per_class: int,
-) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], List[int]]:
+) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], List[int], List[int]]:
     counts = Counter(int(y) for y in Y_contig)
     keep_old = sorted(c for c, n in counts.items() if n >= min_per_class)
     if not keep_old:
@@ -202,10 +215,10 @@ def filter_by_min_per_class(
     row_mask = np.array([int(y) in old_to_new for y in Y_contig], dtype=bool)
     Y_f = np.array([old_to_new[int(y)] for y in Y_contig[row_mask]], dtype=np.int64)
     class_counts = [counts[c] for c in keep_old]
-    return row_mask, Y_f, new_token_ids, class_counts
+    return row_mask, Y_f, new_token_ids, class_counts, keep_old
 
 
-BEHAVIORAL_LABELS = {"F_N": 0, "C": 1}
+BEHAVIORAL_LABELS = {"O": 0, "F_N": 1, "C": 2}  # 3-class; O kept for both rules
 
 # Tri-support prompt variants for behavioral-mode NC (hidden states at readout).
 SUPPORT_VARIANTS: List[Tuple[str, str]] = [
@@ -223,8 +236,17 @@ def behavioral_label(
     tokenizer,
     device: str,
     gen_max_tokens: int,
+    collapse_rule: str = "soft",
 ) -> Optional[int]:
-    """Return 0 (F_N) or 1 (C); None if O or missing prompts."""
+    """Return the group's integer label (see BEHAVIORAL_LABELS); None if
+    missing prompts. Flip (F_N) is always classify_pair's soft-match rule.
+
+    collapse_rule='soft' (default): collapse (C) is also soft-match
+    (classify_pair, unmodified) -- both cases decided the same way.
+    collapse_rule='token': collapse (C) is a literal token-id match against
+    a_div instead (classify_pair_token_collapse).
+    O (other, neither) is kept as its own class either way.
+    """
     if all(k in trip for k in ("p_response", "m_response", "s0_response")):
         p_resp = trip["p_response"]
         m_resp = trip["m_response"]
@@ -238,6 +260,20 @@ def behavioral_label(
         p_resp = greedy_response(model, tokenizer, pp, device, gen_max_tokens)
         m_resp = greedy_response(model, tokenizer, pm, device, gen_max_tokens)
         s0_resp = greedy_response(model, tokenizer, pn, device, gen_max_tokens)
+
+    if collapse_rule == "token":
+        try:
+            a_div, _, _ = candidate_first_div_token_ids(
+                tokenizer, trip["gold_a"], trip["gold_b"],
+            )
+        except Exception:
+            a_div = -1
+        group = classify_pair_token_collapse(
+            p_resp, m_resp, s0_resp, trip["gold_a"], trip["gold_b"],
+            a_div, tokenizer,
+        )
+        return BEHAVIORAL_LABELS.get(group)
+
     group = classify_pair(
         p_resp, m_resp, s0_resp, trip["gold_a"], trip["gold_b"],
     )
@@ -604,6 +640,7 @@ def main() -> None:
         if args.class_mode == "behavioral":
             y = behavioral_label(
                 trip, model, tokenizer, args.device, args.gen_max_tokens,
+                collapse_rule=args.collapse_rule,
             )
             if y is None:
                 continue
@@ -660,19 +697,21 @@ def main() -> None:
         print(f"  support variants: {', '.join(H_stacks)}")
 
     token_ids_kept: Optional[np.ndarray] = None
+    behavioral_label_names = {v: k for k, v in BEHAVIORAL_LABELS.items()}
     if args.class_mode == "behavioral":
         Y_sparse = label_arr
-        print(
-            f"Behavioral groups before filter: "
-            f"F_N={int((Y_sparse == 0).sum())}, C={int((Y_sparse == 1).sum())}"
+        counts_str = ", ".join(
+            f"{behavioral_label_names[v]}={int((Y_sparse == v).sum())}"
+            for v in sorted(behavioral_label_names)
         )
+        print(f"Behavioral groups before filter ({args.collapse_rule}): {counts_str}")
     else:
         uniq_toks = sorted(set(label_arr.tolist()))
         tok_to_cls = {t: i for i, t in enumerate(uniq_toks)}
         Y_sparse = np.array([tok_to_cls[t] for t in label_arr], dtype=np.int64)
         token_ids_kept = np.array(uniq_toks, dtype=np.int64)
 
-    row_mask, Y, token_ids_kept, class_counts = filter_by_min_per_class(
+    row_mask, Y, token_ids_kept, class_counts, keep_old = filter_by_min_per_class(
         Y_sparse, token_ids_kept, args.min_per_class,
     )
     H_stacks = {v: H_stacks[v][row_mask] for v in H_stacks}
@@ -799,10 +838,13 @@ def main() -> None:
         summary["metrics"]["NC3"] = "nc3_dual_error, simdot/simcos/dists (-dual)"
         summary["metrics"]["NC4"] = "nc4_agree, nc4_hits, nc4_misses (-decs)"
     else:
-        summary["behavioral_labels"] = {"0": "F_N", "1": "C"}
+        summary["collapse_rule"] = args.collapse_rule
+        summary["behavioral_labels"] = {
+            str(v): behavioral_label_names[v] for v in sorted(behavioral_label_names)
+        }
         summary["nc3_nc4"] = "omitted (behavioral labels lack lm_head rows)"
-        summary["class_counts"]["F_N"] = int(class_counts[0]) if len(class_counts) > 0 else 0
-        summary["class_counts"]["C"] = int(class_counts[1]) if len(class_counts) > 1 else 0
+        for cls_id, cnt in zip(keep_old, class_counts):
+            summary["class_counts"][behavioral_label_names.get(cls_id, str(cls_id))] = int(cnt)
     if args.label_shuffle:
         summary["shuffle_seed"] = args.seed
         final_ell = H_stack.shape[1] - 1
