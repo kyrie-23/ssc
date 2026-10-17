@@ -1,537 +1,375 @@
 #!/usr/bin/env python3
-"""
-get_intervention_alignment.py -- score the −D prior-suppression intervention
-against get_ab_alignment.py's FIXED empirical prototypes.
+"""Paired −D experiment on the existing 2k runs; PI intervention is imported unchanged.
 
-For each C_recollapse pair (mid-layers briefly favored evidence b, final
-layer reasserted a -- see ekc_trajectory_analysis.py), applies
-ekc_trajectory_intervention.py's Intervention A ("suppress_negative": strip
-only the negative-along-d, i.e. prior-restoring, component of each late
-layer's residual update) to the s⁻ prompt, captures the full-depth readout
-hidden state under the intervention, and scores it -- layer by layer --
-against the SAME a/b class-mean prototypes get_ab_alignment.py already built
-from the full usable pool (persisted via --save_prototypes as
-ab_prototypes.npz). Unintervened s⁻/s⁺/s⁰ baselines are captured fresh in
-THIS run, through the same code path as the intervened condition -- not
-read from get_ab_alignment.py's (separately captured) per-example npz,
-since comparing across two different capture sessions risks a silent
-pipeline/version mismatch swamping the actual intervention effect.
-
-Question this answers: does suppressing only the prior-restoring residual
-update in the late layers make the intervened s⁻ align_a/align_b curve
-flatten back toward the s⁺/s⁰ level? If so, the late-layer NC/alignment
-divergence is the aggregate footprint of that specific restoring
-computation, not just a correlate of the eventual behavioral outcome.
-
-Prerequisites (must already exist on disk):
-    outputs/ekc_matrix/<cell>/ekc_per_pair.npz        (evidence_knowledge_competition.py)
-    outputs/ekc_trajectory/<cell>/ekc_trajectory_per_pair.npz (ekc_trajectory_analysis.py)
-    <alignment_run_dir>/ab_prototypes.npz             (get_ab_alignment.py)
-    <alignment_run_dir>/ab_alignment_per_example_C.npz (get_ab_alignment.py, --tri_jsonl run)
-
-Usage::
-
-    python scripts/get_intervention_alignment.py \\
-        --alignment_run_dir nc_out/qwen_hotpot_2k \\
-        --dataset hotpot --model_short qwen \\
-        --tri_jsonl nc_out/qwen_hotpot_2k/tri_responses.jsonl \\
-        --load_n_pairs 6000 \\
-        --out_dir nc_out/qwen_hotpot_2k/intervention_alignment
+For baseline-selected C_recollapse examples, capture all three contexts before
+and after suppression. Use baseline s-minus token-class prototypes and centering
+for every condition, excluding the query's cached state (fixed leave-one-out).
+Prototype labels come from the exact cached responses, not regenerated answers.
+Final hidden_states entry is model-normalized, as in the original state caches.
 """
 from __future__ import annotations
-
 import argparse
+import csv
+import hashlib
 import json
-import os
-import random
+from pathlib import Path
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from contextlib import nullcontext
+from collections import Counter
 
 import numpy as np
 import torch
-from tqdm import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-_SRC = os.path.join(_ROOT, "src")
-if _SRC not in sys.path:
-    sys.path.insert(0, _SRC)
-
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'src'))
 from multihop_data_loader import load_samples
 from layer_tri_support import _auto_max_length
-from evidence_knowledge_competition import (
-    rebuild_triplet_with_explicit_gold_b,
-    load_responses_from_jsonl,
-)
-from ekc_circuit_utils import find_decoder_layers, find_lm_head, tokenize_with_truncation
-from ekc_trajectory_intervention import (
-    get_d_direction, TrajectoryHookContext, build_real_window,
-)
+from evidence_knowledge_competition import rebuild_triplet_with_explicit_gold_b
+from ekc_circuit_utils import candidate_first_div_token_ids, find_decoder_layers, tokenize_with_truncation
+from ekc_trajectory_intervention import get_d_direction, TrajectoryHookContext, build_real_window
 
-try:
+DATASETS = ('hotpot', '2wikimultihop', 'musique')
+STATES = ('s_minus', 's_plus', 's_null')
+LABELS = ('s⁻: conflicting context', 's⁺: correct context', 's₀: redacted context')
+METRICS = ('align_a', 'align_b', 'gap')
+
+
+def digest(path):
+    with open(path, 'rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
+
+
+def write_json(path, value):
+    Path(path).write_text(json.dumps(value, indent=2, allow_nan=False) + '\n')
+
+
+def stats(x):
+    x = np.asarray(x)
+    x = x[np.isfinite(x)]
+    return {'n': len(x), 'mean': float(x.mean()) if len(x) else None,
+            'sem': float(x.std(ddof=1) / np.sqrt(len(x))) if len(x) > 1 else None}
+
+
+def cosine(h, v):
+    den = np.linalg.norm(h, axis=-1) * np.linalg.norm(v, axis=-1)
+    return np.divide(np.sum(h * v, axis=-1), den,
+                     out=np.full(den.shape, np.nan), where=den > 0)
+
+
+class BaselineReferences:
+    """Fixed per-query references; never estimated from intervened states."""
+    def __init__(self, run, responses, tokenizer, min_count):
+        with np.load(run / 'hidden_states.npz', allow_pickle=True) as z:
+            self.ids = [str(i) for i in z['ids']]
+            self.h = z['H_s_minus'].astype(np.float64)
+            saved_b = z['token_ids'][z['Y']]
+        self.lookup = {sid: i for i, sid in enumerate(self.ids)}
+        self.tokens = np.array([candidate_first_div_token_ids(
+            tokenizer, responses[sid]['gold_a'], responses[sid]['gold_b'])[:2]
+            for sid in self.ids])
+        if not np.array_equal(saved_b, self.tokens[:, 1]):
+            raise ValueError('Cached answers do not match saved hidden-state token labels')
+        self.valid = (self.tokens[:, 0] >= 0) & (self.tokens[:, 1] >= 0)
+        self.valid &= self.tokens[:, 0] != self.tokens[:, 1]
+        self.n = int(self.valid.sum())
+        self.total = self.h[self.valid].sum(axis=0)
+        self.min_count = min_count
+        self.pools = []
+        for col in range(2):
+            pool = {}
+            for token in np.unique(self.tokens[self.valid, col]):
+                mask = self.valid & (self.tokens[:, col] == token)
+                pool[int(token)] = (int(mask.sum()), self.h[mask].sum(axis=0))
+            self.pools.append(pool)
+
+    def query(self, sid, a, b_tokens):
+        idx = self.lookup.get(sid)
+        own = idx is not None and self.valid[idx]
+        h_own = self.h[idx] if own else 0
+        center = (self.total - h_own) / (self.n - int(own))
+        def proto(col, token):
+            if token not in self.pools[col]:
+                return None
+            n, total = self.pools[col][token]
+            member = own and self.tokens[idx, col] == token
+            n = n - int(member)
+            if n < self.min_count:
+                return None
+            return (total - (h_own if member else 0)) / n
+        pa = proto(0, a)
+        bs = [proto(1, t) for t in b_tokens]
+        available = [b for b in bs if b is not None]
+        pb = np.mean(available, axis=0) if available else None
+        return center, pa, pb, len(available), len(bs)
+
+    def save(self, path):
+        data = {'ids': np.array(self.ids), 'valid': self.valid,
+                'tokens': self.tokens, 'global_sum': self.total,
+                'n': np.array(self.n), 'min_per_class': np.array(self.min_count)}
+        for col, name in enumerate(('a', 'b')):
+            ids = sorted(i for i, (n, _) in self.pools[col].items() if n >= self.min_count)
+            data[name + '_class_ids'] = np.array(ids)
+            data[name + '_counts'] = np.array([self.pools[col][i][0] for i in ids])
+            data[name + '_sums'] = (np.stack([self.pools[col][i][1] for i in ids]) if ids else np.empty((0, *self.h.shape[1:])))
+        np.savez_compressed(path, **data)
+
+
+@torch.inference_mode()
+def capture(model, tokens, a, b, ctx):
+    with ctx:
+        out = model(input_ids=tokens, output_hidden_states=True, use_cache=False)
+    h = torch.stack([v[0, -1] for v in out.hidden_states]).float().cpu().numpy()
+    margin = float((out.logits[0, -1, b].float() - out.logits[0, -1, a].float()).item())
+    return h, margin
+
+
+def summarize_plot(outdir, dataset):
     import matplotlib
-    matplotlib.use("Agg")
+    matplotlib.use('Agg')
     import matplotlib.pyplot as plt
-    HAS_MPL = True
-except ImportError:
-    HAS_MPL = False
-
-
-def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(
-        description="Score the -D prior-suppression intervention against fixed a/b prototypes")
-    p.add_argument("--alignment_run_dir", required=True,
-                   help="get_ab_alignment.py run dir (has ab_prototypes.npz and "
-                        "ab_alignment_per_example_C.npz)")
-    p.add_argument("--dataset", required=True,
-                   choices=["hotpot", "2wikimultihop", "musique"])
-    p.add_argument("--model_name", default="Qwen/Qwen2.5-7B-Instruct")
-    p.add_argument("--model_short", default="qwen")
-    p.add_argument("--device", default="cuda:0")
-    p.add_argument("--torch_dtype", default="bfloat16",
-                   choices=["float16", "bfloat16", "float32"])
-    p.add_argument("--ekc_root", default="outputs/ekc_matrix")
-    p.add_argument("--traj_root", default="outputs/ekc_trajectory")
-    p.add_argument("--scheme", default="mean", choices=["mean", "sum", "div"])
-    p.add_argument("--tri_jsonl", required=True,
-                   help="Cached tri_responses.jsonl (gen_responses.py) -- reused "
-                        "directly, does not need to live under outputs/tri_support_matrix/")
-    p.add_argument("--load_n_pairs", type=int, default=6000,
-                   help="Must be >= the sample_size used by the get_nc.py run that "
-                        "produced --tri_jsonl, or the raw-sample lookup misses ids "
-                        "(hotpot's loader is a fixed shuffle truncated to this size).")
-    p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--window_mode", default="late_recollapse_band",
-                   choices=["late_recollapse_band", "tau_down", "tau_down_to_end", "late_band"])
-    p.add_argument("--late_recollapse_min_frac", type=float, default=0.75)
-    p.add_argument("--lam", type=float, default=1.0)
-    p.add_argument("--n_pairs_max", type=int, default=80,
-                   help="Cap on |C_recollapse| pairs (controls runtime).")
-    p.add_argument("--max_length", type=int, default=0)
-    p.add_argument("--out_dir", default="")
-    return p.parse_args()
-
-
-def cell_name(short: str, dataset: str) -> str:
-    return f"{short}_{dataset}"
-
-
-@torch.no_grad()
-def capture_readout_states(model, tokenizer, prompt: str, max_length: int, device: str,
-                            hook_ctx) -> Optional[np.ndarray]:
-    """One forward with (or without) an active intervention hook; returns
-    (L+1, d) hidden states at the readout position -- same convention as
-    ekc_tuned_lens.capture_readout_hidden_states / get_ab_alignment's H."""
-    full_t, P = tokenize_with_truncation(tokenizer, prompt, max_length, device)
-    if P < 2:
-        return None
-    readout_pos = P - 1
-    with hook_ctx:
-        out = model(input_ids=full_t, output_hidden_states=True, use_cache=False)
-    hs = out.hidden_states
-    if not hs:
-        return None
-    H = torch.stack([h[0, readout_pos, :] for h in hs]).detach().to(torch.float32).cpu().numpy()
-    del out, hs
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-    return H
-
-
-class _NullCtx:
-    def __enter__(self): return self
-    def __exit__(self, *exc): return False
-
-
-def score_against_prototypes(
-    H: np.ndarray, a_div: int, b_tokens: List[int],
-    a_class_ids: np.ndarray, a_class_means: np.ndarray,
-    b_class_ids: np.ndarray, b_class_means: np.ndarray,
-    mu_g: np.ndarray,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Per-layer (align_a, align_b) of one captured (L,d) hidden-state stack
-    against the FIXED prototypes -- no LOO (this example was never in the
-    pool that built them). b uses the same multi-token average as
-    get_ab_alignment.b_full_prototypes: one lookup per token in the gold_b
-    tokenization, averaged."""
-    L = H.shape[0]
-    align_a = np.full(L, np.nan, dtype=np.float64)
-    align_b = np.full(L, np.nan, dtype=np.float64)
-    a_idx_map = {int(c): i for i, c in enumerate(a_class_ids)}
-    b_idx_map = {int(c): i for i, c in enumerate(b_class_ids)}
-    a_pos = a_idx_map.get(int(a_div))
-    b_positions = [b_idx_map[t] for t in b_tokens if t in b_idx_map]
-
-    for ell in range(L):
-        h_c = H[ell].astype(np.float64) - mu_g[ell].astype(np.float64)
-        nh = np.linalg.norm(h_c)
-        if nh <= 0:
-            continue
-        if a_pos is not None:
-            va = a_class_means[ell, a_pos].astype(np.float64) - mu_g[ell].astype(np.float64)
-            nv = np.linalg.norm(va)
-            if nv > 0:
-                align_a[ell] = float(np.dot(h_c, va) / (nh * nv))
-        if b_positions:
-            vecs = [b_class_means[ell, p].astype(np.float64) for p in b_positions]
-            vb = np.mean(vecs, axis=0) - mu_g[ell].astype(np.float64)
-            nv = np.linalg.norm(vb)
-            if nv > 0:
-                align_b[ell] = float(np.dot(h_c, vb) / (nh * nv))
-    return align_a, align_b
-
-
-def nc3_cosine_to_unembedding(
-    H: np.ndarray, a_div: int, b_div: int, mu_g: np.ndarray, W_U: np.ndarray,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Per-layer NC3 (RESEARCH_LOG.md's directional-readout metric): cosine
-    of the centered hidden state to the STATIC unembedding row of a token
-    (W_U[token_id]), not to an empirical class mean. Per-example, no class
-    pooling needed -- unlike score_against_prototypes this scales fine to a
-    handful of examples. -D suppression edits exactly along
-    d=(W_U[b_div]-W_U[a_div])/||.||, so this is the metric most directly on
-    the intervention's own axis."""
-    L = H.shape[0]
-    nc3_a = np.full(L, np.nan, dtype=np.float64)
-    nc3_b = np.full(L, np.nan, dtype=np.float64)
-    wa = W_U[a_div].astype(np.float64)
-    wb = W_U[b_div].astype(np.float64)
-    for ell in range(L):
-        h_c = H[ell].astype(np.float64) - mu_g[ell].astype(np.float64)
-        nh = np.linalg.norm(h_c)
-        if nh <= 0:
-            continue
-        na = np.linalg.norm(wa)
-        if na > 0:
-            nc3_a[ell] = float(np.dot(h_c, wa) / (nh * na))
-        nb = np.linalg.norm(wb)
-        if nb > 0:
-            nc3_b[ell] = float(np.dot(h_c, wb) / (nh * nb))
-    return nc3_a, nc3_b
-
-
-def main() -> None:
-    args = parse_args()
-    random.seed(args.seed); np.random.seed(args.seed); torch.manual_seed(args.seed)
-    cell = cell_name(args.model_short, args.dataset)
-    out_dir = args.out_dir or os.path.join(args.alignment_run_dir, "intervention_alignment")
-    os.makedirs(out_dir, exist_ok=True)
-    if args.max_length <= 0:
-        args.max_length = _auto_max_length(args.dataset, args.model_name)
-
-    # ── fixed prototypes from get_ab_alignment.py ────────────────────────────
-    proto_path = os.path.join(args.alignment_run_dir, "ab_prototypes.npz")
-    if not os.path.isfile(proto_path):
-        raise SystemExit(f"Missing {proto_path} -- run get_ab_alignment.py first.")
-    proto = np.load(proto_path)
-    a_class_ids = proto["a_class_ids"]
-    b_class_ids = proto["b_class_ids"]
-    a_class_means = proto["a_class_means_s_minus"]
-    b_class_means = proto["b_class_means_s_minus"]
-    mu_g = proto["mu_g_s_minus"]
-    print(f"Loaded prototypes: {proto_path}  "
-          f"(K_a={len(a_class_ids)}, K_b={len(b_class_ids)}, L={mu_g.shape[0]})")
-
-    # ── unintervened baselines for the same ids (already scored, no recompute) ─
-    base_c_path = os.path.join(args.alignment_run_dir, "ab_alignment_per_example_C.npz")
-    if not os.path.isfile(base_c_path):
-        raise SystemExit(
-            f"Missing {base_c_path} -- run get_ab_alignment.py with --tri_jsonl "
-            f"first (needed for the unintervened s-/s+/s0 baselines)."
-        )
-    base = np.load(base_c_path, allow_pickle=True)
-    base_ids = np.asarray(base["ids"], dtype=object)
-    base_idx = {str(x): i for i, x in enumerate(base_ids)}
-    print(f"Loaded {len(base_ids)} unintervened Collapse-group baselines from {base_c_path}")
-
-    # ── trajectory metadata: pick the C_recollapse subset ────────────────────
-    traj_npz = os.path.join(args.traj_root, cell, "ekc_trajectory_per_pair.npz")
-    if not os.path.isfile(traj_npz):
-        raise SystemExit(f"Missing {traj_npz} -- run ekc_trajectory_analysis.py first.")
-    tz = np.load(traj_npz, allow_pickle=True)
-    traj_ids = np.asarray(tz["ids"], dtype=object)
-    sub_group = np.asarray(tz[f"{args.scheme}_sub_group"], dtype=object)
-    tau_down_arr = np.asarray(tz[f"{args.scheme}_tau_down"], dtype=np.int32)
-    crec_ids = [str(traj_ids[i]) for i in range(len(traj_ids))
-                if str(sub_group[i]) == "C_recollapse" and tau_down_arr[i] >= 0]
-    tau_down_map = {str(traj_ids[i]): int(tau_down_arr[i]) for i in range(len(traj_ids))}
-    print(f"C_recollapse (scheme={args.scheme}): {len(crec_ids)} candidates "
-          f"out of {len(traj_ids)} scored pairs")
-    if not crec_ids:
-        raise SystemExit("No C_recollapse pairs found -- nothing to intervene on.")
-
-    # ── gold_a/gold_b + raw samples to rebuild s- prompts ─────────────────────
-    responses = load_responses_from_jsonl(args.tri_jsonl)
-    print(f"Loading {args.load_n_pairs} raw samples ({args.dataset})...")
-    base_raw = load_samples(args.dataset, args.load_n_pairs, args.seed,
-                             short_answer_max_words=5)
-    raw_by_id = {str(r["id"]): r for r in base_raw}
-
-    targets: List[Tuple[str, Dict[str, Any], int]] = []
-    n_no_resp = n_no_raw = n_rebuild_fail = 0
-    for sid in crec_ids:
-        resp = responses.get(sid)
-        if resp is None:
-            n_no_resp += 1; continue
-        raw = raw_by_id.get(sid)
-        if raw is None:
-            n_no_raw += 1; continue
-        gb = (resp.get("gold_b") or "").strip()
-        if not gb:
-            n_no_resp += 1; continue
-        trip = rebuild_triplet_with_explicit_gold_b(raw, gb)
-        if trip is None:
-            n_rebuild_fail += 1; continue
-        if sid not in base_idx:
-            continue  # no unintervened baseline to compare against
-        targets.append((sid, trip, tau_down_map[sid]))
-    rng = random.Random(args.seed)
-    rng.shuffle(targets)
-    if args.n_pairs_max > 0 and len(targets) > args.n_pairs_max:
-        targets = targets[: args.n_pairs_max]
-    print(f"  usable C_recollapse pairs: {len(targets)}  "
-          f"(no_resp={n_no_resp}, no_raw={n_no_raw}, rebuild_fail={n_rebuild_fail})")
-    if not targets:
-        raise SystemExit("No usable C_recollapse pairs after filtering.")
-
-    # ── load model ────────────────────────────────────────────────────────────
-    dtype = {"float16": torch.float16, "bfloat16": torch.bfloat16,
-             "float32": torch.float32}[args.torch_dtype]
-    print(f"Loading model: {args.model_name}")
-    tokenizer = AutoTokenizer.from_pretrained(args.model_name, trust_remote_code=True)
-    model = AutoModelForCausalLM.from_pretrained(
-        args.model_name, torch_dtype=dtype, device_map=args.device,
-        attn_implementation="eager", trust_remote_code=True,
-    )
-    model.eval()
-    n_layers = len(find_decoder_layers(model))
-    print(f"  n_layers = {n_layers}, prototype L = {mu_g.shape[0]}")
-    W_U = find_lm_head(model).weight.detach().to(torch.float32).cpu().numpy()
-
-    # ── run: matched pre/post capture + score, per pair ────────────────────────
-    # Everything is captured fresh in THIS run, through the SAME code path,
-    # for both the intervened and unintervened conditions -- comparing against
-    # a saved baseline from a separate run/session risks a silent pipeline
-    # mismatch (prompt reconstruction, library versions, etc.) swamping the
-    # actual intervention effect with noise unrelated to it.
-    ids_used: List[str] = []
-    align_a_int, align_b_int = [], []
-    align_a_pre, align_b_pre = [], []
-    align_a_splus, align_b_splus = [], []
-    align_a_snull, align_b_snull = [], []
-    nc3_a_int, nc3_b_int = [], []
-    nc3_a_pre, nc3_b_pre = [], []
-    nc3_a_splus, nc3_b_splus = [], []
-    nc3_a_snull, nc3_b_snull = [], []
-    windows: List[List[int]] = []
-
-    for sid, trip, tau_down in tqdm(targets, desc="intervention"):
-        prompt = trip["s_minus"]["prompt"]
-        d_info = get_d_direction(tokenizer, model, trip["gold_a"], trip["gold_b"])
-        if d_info is None:
-            continue
-        d_dir, a_div, b_div_first = d_info
-        b_ids = tokenizer.encode(" " + trip["gold_b"].strip(), add_special_tokens=False) \
-            or tokenizer.encode(trip["gold_b"].strip(), add_special_tokens=False)
-        b_ids = list(b_ids)
-
-        W = build_real_window(
-            tau_down, n_layers, mode=args.window_mode,
-            late_recollapse_min_frac=args.late_recollapse_min_frac,
-        )
-
-        full_t, P = tokenize_with_truncation(tokenizer, prompt, args.max_length, args.device)
-        target_pos = P - 1
-        hook_ctx = TrajectoryHookContext(
-            model, target_pos=target_pos, target_layers=W,
-            d_dir=d_dir, mode="suppress_negative", lam=args.lam,
-        )
-        H_pre  = capture_readout_states(model, tokenizer, prompt, args.max_length,
-                                         args.device, _NullCtx())
-        H_post = capture_readout_states(model, tokenizer, prompt, args.max_length,
-                                         args.device, hook_ctx)
-        H_splus = capture_readout_states(model, tokenizer, trip["s_plus"]["prompt"],
-                                          args.max_length, args.device, _NullCtx())
-        H_snull = capture_readout_states(model, tokenizer, trip["s_null"]["prompt"],
-                                          args.max_length, args.device, _NullCtx())
-        if H_pre is None or H_post is None or H_splus is None or H_snull is None:
-            continue
-
-        aa_pre,  bb_pre  = score_against_prototypes(
-            H_pre, a_div, b_ids, a_class_ids, a_class_means, b_class_ids, b_class_means, mu_g)
-        aa_i,    bb_i    = score_against_prototypes(
-            H_post, a_div, b_ids, a_class_ids, a_class_means, b_class_ids, b_class_means, mu_g)
-        aa_sp,   bb_sp   = score_against_prototypes(
-            H_splus, a_div, b_ids, a_class_ids, a_class_means, b_class_ids, b_class_means, mu_g)
-        aa_sn,   bb_sn   = score_against_prototypes(
-            H_snull, a_div, b_ids, a_class_ids, a_class_means, b_class_ids, b_class_means, mu_g)
-
-        n3a_pre,  n3b_pre  = nc3_cosine_to_unembedding(H_pre,   a_div, b_div_first, mu_g, W_U)
-        n3a_i,    n3b_i    = nc3_cosine_to_unembedding(H_post,  a_div, b_div_first, mu_g, W_U)
-        n3a_sp,   n3b_sp   = nc3_cosine_to_unembedding(H_splus, a_div, b_div_first, mu_g, W_U)
-        n3a_sn,   n3b_sn   = nc3_cosine_to_unembedding(H_snull, a_div, b_div_first, mu_g, W_U)
-
-        ids_used.append(sid)
-        align_a_int.append(aa_i); align_b_int.append(bb_i)
-        align_a_pre.append(aa_pre); align_b_pre.append(bb_pre)
-        align_a_splus.append(aa_sp); align_b_splus.append(bb_sp)
-        align_a_snull.append(aa_sn); align_b_snull.append(bb_sn)
-        nc3_a_int.append(n3a_i); nc3_b_int.append(n3b_i)
-        nc3_a_pre.append(n3a_pre); nc3_b_pre.append(n3b_pre)
-        nc3_a_splus.append(n3a_sp); nc3_b_splus.append(n3b_sp)
-        nc3_a_snull.append(n3a_sn); nc3_b_snull.append(n3b_sn)
-        windows.append(W)
-
-    if not ids_used:
-        raise SystemExit("No pairs produced usable captures.")
-
-    align_a_int = np.stack(align_a_int); align_b_int = np.stack(align_b_int)
-    align_a_pre = np.stack(align_a_pre); align_b_pre = np.stack(align_b_pre)
-    align_a_splus = np.stack(align_a_splus); align_b_splus = np.stack(align_b_splus)
-    align_a_snull = np.stack(align_a_snull); align_b_snull = np.stack(align_b_snull)
-    nc3_a_int = np.stack(nc3_a_int); nc3_b_int = np.stack(nc3_b_int)
-    nc3_a_pre = np.stack(nc3_a_pre); nc3_b_pre = np.stack(nc3_b_pre)
-    nc3_a_splus = np.stack(nc3_a_splus); nc3_b_splus = np.stack(nc3_b_splus)
-    nc3_a_snull = np.stack(nc3_a_snull); nc3_b_snull = np.stack(nc3_b_snull)
-    N, L = align_a_int.shape
-    print(f"Captured {N} pairs, L={L} layers")
-
-    def _col_mean_sem(v: np.ndarray) -> Tuple[float, float]:
-        v = v[np.isfinite(v)]
-        if v.size == 0:
-            return float("nan"), float("nan")
-        if v.size == 1:
-            return float(v[0]), float("nan")
-        return float(v.mean()), float(v.std(ddof=1) / np.sqrt(v.size))
-
-    conditions = {
-        "s_minus_pre":  (align_a_pre, align_b_pre),
-        "s_minus_post": (align_a_int, align_b_int),
-        "s_plus_pre":   (align_a_splus, align_b_splus),
-        "s_null_pre":   (align_a_snull, align_b_snull),
-    }
-    nc3_conditions = {
-        "s_minus_pre":  (nc3_a_pre, nc3_b_pre),
-        "s_minus_post": (nc3_a_int, nc3_b_int),
-        "s_plus_pre":   (nc3_a_splus, nc3_b_splus),
-        "s_null_pre":   (nc3_a_snull, nc3_b_snull),
-    }
+    with np.load(outdir / 'per_pair.npz') as z:
+        values = z['alignment']  # pair, state, pre/post, metric, layer
+        margins = z['margin']
+        ids = z['ids']
     rows = []
-    for ell in range(L):
-        row: Dict[str, Any] = {"layer": ell}
-        for cond, (A, B) in conditions.items():
-            am, asem = _col_mean_sem(A[:, ell])
-            bm, bsem = _col_mean_sem(B[:, ell])
-            row[f"align_a_{cond}"] = am
-            row[f"align_a_{cond}_sem"] = asem
-            row[f"align_b_{cond}"] = bm
-            row[f"align_b_{cond}_sem"] = bsem
-            gap = A[:, ell] - B[:, ell]
-            row[f"gap_{cond}"] = float(np.nanmean(gap)) if np.isfinite(gap).any() else float("nan")
-        for cond, (A, B) in nc3_conditions.items():
-            am, asem = _col_mean_sem(A[:, ell])
-            bm, bsem = _col_mean_sem(B[:, ell])
-            row[f"nc3_a_{cond}"] = am
-            row[f"nc3_a_{cond}_sem"] = asem
-            row[f"nc3_b_{cond}"] = bm
-            row[f"nc3_b_{cond}_sem"] = bsem
-            gap = A[:, ell] - B[:, ell]
-            row[f"nc3_gap_{cond}"] = float(np.nanmean(gap)) if np.isfinite(gap).any() else float("nan")
-        rows.append(row)
-
-    import csv
-    csv_path = os.path.join(out_dir, "intervention_alignment_per_layer.csv")
-    with open(csv_path, "w", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
-        w.writeheader(); w.writerows(rows)
-    print(f"Wrote {csv_path}")
-
-    np.savez_compressed(
-        os.path.join(out_dir, "intervention_alignment_per_pair.npz"),
-        ids=np.array(ids_used, dtype=object),
-        align_a_s_minus_pre=align_a_pre, align_b_s_minus_pre=align_b_pre,
-        align_a_s_minus_post=align_a_int, align_b_s_minus_post=align_b_int,
-        align_a_s_plus_pre=align_a_splus, align_b_s_plus_pre=align_b_splus,
-        align_a_s_null_pre=align_a_snull, align_b_s_null_pre=align_b_snull,
-        nc3_a_s_minus_pre=nc3_a_pre, nc3_b_s_minus_pre=nc3_b_pre,
-        nc3_a_s_minus_post=nc3_a_int, nc3_b_s_minus_post=nc3_b_int,
-        nc3_a_s_plus_pre=nc3_a_splus, nc3_b_s_plus_pre=nc3_b_splus,
-        nc3_a_s_null_pre=nc3_a_snull, nc3_b_s_null_pre=nc3_b_snull,
-        windows=np.array([str(w) for w in windows], dtype=object),
-    )
-
-    summary = {
-        "dataset": args.dataset, "scheme": args.scheme,
-        "window_mode": args.window_mode, "lam": args.lam,
-        "n_pairs": N, "n_layers": L,
-        "final_layer": {
-            cond: {"align_a": rows[-1][f"align_a_{cond}"],
-                   "align_b": rows[-1][f"align_b_{cond}"],
-                   "gap": rows[-1][f"gap_{cond}"],
-                   "nc3_a": rows[-1][f"nc3_a_{cond}"],
-                   "nc3_b": rows[-1][f"nc3_b_{cond}"],
-                   "nc3_gap": rows[-1][f"nc3_gap_{cond}"]}
-            for cond in conditions
-        },
-    }
-    json_path = os.path.join(out_dir, "intervention_alignment_summary.json")
-    with open(json_path, "w") as f:
-        json.dump(summary, f, indent=2)
-    print(f"Wrote {json_path}")
-
-    if HAS_MPL:
-        fig, axes = plt.subplots(2, 3, figsize=(16.5, 8.6), sharex=True)
-        row_specs = [
-            ("", "empirical class-mean prototype (get_ab_alignment.py)",
-             [("align_a", "cosine to M[a]", "Alignment to a (correct answer)"),
-              ("align_b", "cosine to M[b]", "Alignment to b (misinformed context)"),
-              ("gap", "align_a − align_b", "Gap (positive = leaning correct)")]),
-            ("nc3_", "NC3: static unembedding row (RESEARCH_LOG.md's directional metric)",
-             [("nc3_a", "cosine to W_U[a_div]", "NC3 to a (correct answer)"),
-              ("nc3_b", "cosine to W_U[b_div]", "NC3 to b (misinformed context)"),
-              ("nc3_gap", "NC3_a − NC3_b", "NC3 gap (positive = leaning correct)")]),
-        ]
-        colors = {"s_minus_pre": "#B1483C", "s_minus_post": "#2CA02C",
-                  "s_plus_pre": "#2F5AA8", "s_null_pre": "#7A8296"}
-        labels = {"s_minus_pre": "s⁻ (no intervention)",
-                  "s_minus_post": "s⁻ + −D suppression",
-                  "s_plus_pre": "s⁺ (no intervention)",
-                  "s_null_pre": "s₀ (no intervention)"}
-        Lx = [r["layer"] for r in rows]
-        for row_i, (_prefix, row_label, panels) in enumerate(row_specs):
-            for col_i, (key, ylab, title) in enumerate(panels):
-                ax = axes[row_i, col_i]
-                for cond in conditions:
-                    m = np.array([r[f"{key}_{cond}"] for r in rows], dtype=float)
-                    if key.endswith("gap"):
-                        ax.plot(Lx, m, label=labels[cond], color=colors[cond])
-                    else:
-                        s = np.array([r[f"{key}_{cond}_sem"] for r in rows], dtype=float)
-                        ax.plot(Lx, m, label=labels[cond], color=colors[cond])
-                        ax.fill_between(Lx, m - s, m + s, alpha=0.15, color=colors[cond])
-                ax.axhline(0, lw=0.8, color="k", alpha=0.4)
-                if row_i == 1:
-                    ax.set_xlabel("layer")
-                ax.set_ylabel(f"{row_label}\n{ylab}" if col_i == 0 else ylab, fontsize=9)
-                ax.set_title(title, fontsize=11)
-                if row_i == 0 and col_i == 0:
-                    ax.legend(fontsize=7, loc="upper left")
-        fig.suptitle(f"{cell}  C_recollapse (n={N})  −D prior-suppression "
-                     f"[{args.window_mode}, λ={args.lam}]", fontweight="bold", fontsize=13)
-        fig.tight_layout(rect=[0, 0, 1, 0.96])
-        fig_path = os.path.join(out_dir, "fig_intervention_alignment.png")
-        fig.savefig(fig_path, dpi=150)
-        plt.close(fig)
-        print(f"Wrote {fig_path}")
-
-    print()
-    r = rows[-1]
-    for cond in conditions:
-        print(f"Final layer {cond:>13}: align_a={r[f'align_a_{cond}']:.4f} "
-              f"align_b={r[f'align_b_{cond}']:.4f} gap={r[f'gap_{cond}']:+.4f}  |  "
-              f"NC3 a={r[f'nc3_a_{cond}']:.4f} b={r[f'nc3_b_{cond}']:.4f} "
-              f"gap={r[f'nc3_gap_{cond}']:+.4f}")
+    for s, state in enumerate(STATES):
+        for m, metric in enumerate(METRICS):
+            for layer in range(values.shape[-1]):
+                for phase in range(2):
+                    rows.append({'state': state, 'metric': metric, 'layer': layer,
+                                 'phase': ('baseline', 'suppressed')[phase],
+                                 **stats(values[:, s, phase, m, layer])})
+                rows.append({'state': state, 'metric': metric, 'layer': layer,
+                             'phase': 'paired_change',
+                             **stats(values[:, s, 1, m, layer] - values[:, s, 0, m, layer])})
+    with open(outdir / 'per_layer.csv', 'w') as f:
+        writer = csv.DictWriter(f, fieldnames=rows[0].keys())
+        writer.writeheader(); writer.writerows(rows)
+    summary = {'dataset': dataset, 'n_pairs': len(ids), 'final_layer': {}}
+    for s, state in enumerate(STATES):
+        summary['final_layer'][state] = {
+            metric: {phase: stats(values[:, s, j, m, -1])
+                     for j, phase in enumerate(('baseline', 'suppressed'))}
+            for m, metric in enumerate(METRICS)}
+        summary['final_layer'][state]['margin_change_b_minus_a'] = stats(margins[:, s, 1] - margins[:, s, 0])
+    # Distance to each untreated reference uses the same paired finite subset.
+    # Negative change means the s-minus gap moved closer to that reference.
+    summary['distance_to_untreated_reference'] = {}
+    for s in (1, 2):
+        reference = values[:, s, 0, 2, -1]
+        pre = values[:, 0, 0, 2, -1] - reference
+        post = values[:, 0, 1, 2, -1] - reference
+        summary['distance_to_untreated_reference'][STATES[s]] = {
+            'final_absolute_gap_distance_change': stats(np.abs(post) - np.abs(pre))}
+    write_json(outdir / 'summary.json', summary)
+    fig, axes = plt.subplots(1, 3, figsize=(15, 4.5), sharex=True)
+    draw(axes, values)
+    axes[0].legend(fontsize=7)
+    fig.suptitle(f'{dataset} · 2k source run · C_recollapse n={len(ids)} · fixed baseline references')
+    fig.tight_layout()
+    fig.savefig(outdir / 'curves.png', dpi=170)
+    plt.close(fig)
+    return summary
 
 
-if __name__ == "__main__":
+def draw(axes, values):
+    colors = ('#b23a48', '#2369bd', '#737373')
+    for m, ax in enumerate(axes):
+        for s in range(3):
+            for phase in range(2):
+                x = values[:, s, phase, m]
+                ss = [stats(x[:, l]) for l in range(x.shape[1])]
+                y = np.array([v['mean'] if v['mean'] is not None else np.nan for v in ss])
+                sem = np.array([v['sem'] if v['sem'] is not None else np.nan for v in ss])
+                layers = np.arange(len(y))
+                ax.plot(layers, y, color=colors[s], ls='--' if phase == 0 else '-',
+                        label=LABELS[s] + (' baseline' if phase == 0 else ' −D'))
+                ax.fill_between(layers, y-sem, y+sem, color=colors[s], alpha=.08)
+        valid_n = int(np.isfinite(values[:, 0, 0, m, -1]).sum())
+        ax.set_title(('Alignment to a prototype', 'Alignment to b prototype', 'Alignment gap: a − b')[m] + f' (n={valid_n})')
+        if valid_n == 0:
+            ax.text(.5, .5, 'No eligible independent prototypes', ha='center', transform=ax.transAxes)
+        ax.set_xlabel('Hidden-state index (last = final norm)')
+        ax.set_ylabel('Centered cosine' if m < 2 else 'Cosine difference')
+        ax.axhline(0, color='black', lw=.6, alpha=.3)
+        ax.grid(alpha=.15)
+
+
+def combined(root, datasets):
+    import matplotlib.pyplot as plt
+    fig, axes = plt.subplots(len(datasets), 3, figsize=(16, 4.3 * len(datasets)), squeeze=False)
+    for row, dataset in enumerate(datasets):
+        path = root / f'qwen_{dataset}_2k' / 'intervention_alignment' / 'per_pair.npz'
+        with np.load(path) as z:
+            draw(axes[row], z['alignment'])
+            axes[row, 0].set_ylabel(f'{dataset} · n={len(z["ids"])}\nCentered cosine')
+    axes[0, 0].legend(fontsize=6)
+    fig.suptitle('−D suppression · fixed baseline prototypes · dashed: baseline, solid: suppressed\n'
+                 'All three contexts; shaded bands ±1 SEM across paired examples', fontsize=14)
+    fig.tight_layout(rect=(0, 0, 1, .96))
+    target = root / 'fig_prior_suppression_intervention_2k.png'
+    fig.savefig(target, dpi=180)
+    plt.close(fig)
+    print(f'Wrote {target}', flush=True)
+
+
+def run_dataset(args, dataset, model, tokenizer):
+    run = args.root / f'qwen_{dataset}_2k'
+    outdir = run / 'intervention_alignment'
+    outdir.mkdir(exist_ok=True)
+    responses = {r['id']: r for r in map(json.loads, (run / 'tri_responses.jsonl').read_text().splitlines())}
+    config_keys = ('model_name', 'torch_dtype', 'load_n_pairs', 'seed', 'min_per_class',
+                   'scheme', 'window_mode', 'late_recollapse_min_frac', 'lam', 'max_length')
+    config = {k: getattr(args, k) for k in config_keys}
+    config['dataset'] = dataset
+    config_path = outdir / 'checkpoint_config.json'
+    if args.resume and (outdir / 'per_pair.npz').exists():
+        if not config_path.exists() or json.loads(config_path.read_text())['configuration'] != config:
+            raise ValueError('Cannot resume: missing or incompatible checkpoint configuration')
+    else:
+        write_json(config_path, {'configuration': config, 'source_sha256': digest(Path(__file__))})
+    refs = BaselineReferences(run, responses, tokenizer, args.min_per_class)
+    refs.save(outdir / 'baseline_references.npz')
+    traj_path = ROOT / 'outputs' / 'ekc_trajectory' / f'qwen_{dataset}' / 'ekc_trajectory_per_pair.npz'
+    with np.load(traj_path, allow_pickle=True) as z:
+        candidates = [(str(i), int(t)) for i, g, t in zip(z['ids'], z[args.scheme+'_sub_group'], z[args.scheme+'_tau_down'])
+                      if str(g) == 'C_recollapse' and int(t) >= 0 and str(i) in responses]
+    if args.n_pairs_max:
+        candidates = candidates[:args.n_pairs_max]
+    raw = {str(r['id']): r for r in load_samples(dataset, args.load_n_pairs, args.seed, short_answer_max_words=5)}
+    layers = len(find_decoder_layers(model))
+    max_length = args.max_length or _auto_max_length(dataset, args.model_name)
+    results, margins, ids, windows, applied, diagnostics, skipped = [], [], [], [], [], [], []
+    if args.resume and (outdir / 'per_pair.npz').exists():
+        with np.load(outdir / 'per_pair.npz') as saved:
+            ids = saved['ids'].tolist()
+            results = list(saved['alignment'])
+            margins = list(saved['margin'])
+            applied = list(saved['applied'])
+            windows = [np.flatnonzero(w).tolist() for w in saved['window_mask']]
+        if not set(ids).issubset({sid for sid, _ in candidates}):
+            raise ValueError('Checkpoint contains IDs outside requested candidate set')
+        details = outdir / 'checkpoint_details.json'
+        diagnostics = (json.loads(details.read_text()) if details.exists() else
+                       [{'id': sid, 'resumed_from_original_run': True,
+                         'note': 'Original run saved scores and edit masks; per-layer projections were not checkpointed'} for sid in ids])
+    resumed_count = len(ids)
+    print(f'{dataset}: resuming {resumed_count} completed pairs', flush=True)
+    print(f'{dataset}: {len(responses)} cached responses; {len(candidates)} recollapse candidates', flush=True)
+    for sid, tau in candidates:
+        if sid in ids:
+            continue
+        response = responses[sid]
+        trip = rebuild_triplet_with_explicit_gold_b(raw[sid], response['gold_b']) if sid in raw else None
+        if trip is None:
+            skipped.append({'id': sid, 'reason': 'raw sample missing or prompt reconstruction failed'}); continue
+        if trip['gold_a'] != response['gold_a']:
+            raise ValueError(f'{sid}: cached gold_a disagrees with reconstructed prompt')
+        info = get_d_direction(tokenizer, model, response['gold_a'], response['gold_b'])
+        if info is None:
+            skipped.append({'id': sid, 'reason': 'no divergent answer token'}); continue
+        direction, a, b = info
+        bt = tokenizer.encode(' ' + response['gold_b'].strip(), add_special_tokens=False)
+        center, pa, pb, b_available, b_total = refs.query(sid, a, bt)
+        window = build_real_window(tau, layers, mode=args.window_mode,
+                                  late_recollapse_min_frac=args.late_recollapse_min_frac)
+        if not window:
+            skipped.append({'id': sid, 'reason': 'empty intervention window'}); continue
+        values = np.full((3, 2, 3, layers+1), np.nan)
+        margin = np.empty((3, 2))
+        applied_pair = np.zeros((3, layers), dtype=np.int32)
+        diag = {'id': sid, 'a_prototype_available': pa is not None,
+                'b_tokens_available': b_available, 'b_tokens_total': b_total,
+                'a_div': a, 'b_div': b,
+                'shared_prefix_tokens': candidate_first_div_token_ids(tokenizer, response['gold_a'], response['gold_b'])[2],
+                'contexts': {}}
+        for s, state in enumerate(STATES):
+            tokens, length = tokenize_with_truncation(tokenizer, trip[state]['prompt'], max_length, args.device)
+            hook = TrajectoryHookContext(model, target_pos=length-1, target_layers=window,
+                                         d_dir=direction, mode='suppress_negative', lam=args.lam)
+            pre, margin[s, 0] = capture(model, tokens, a, b, nullcontext())
+            post, margin[s, 1] = capture(model, tokens, a, b, hook)
+            if pre.shape != center.shape:
+                raise ValueError('Baseline and fresh capture shapes disagree')
+            # A late intervention cannot change any state before its first hook.
+            if not np.array_equal(pre[:min(window)+1], post[:min(window)+1]):
+                raise AssertionError(f'{sid}/{state}: pre-intervention states differ')
+            if len(results) == resumed_count:
+                noop, noop_margin = capture(model, tokens, a, b, TrajectoryHookContext(
+                    model, target_pos=length-1, target_layers=window, d_dir=direction,
+                    mode='suppress_negative', lam=0))
+                if not np.array_equal(pre, noop) or margin[s, 0] != noop_margin:
+                    raise AssertionError('Zero-dose intervention does not reproduce baseline')
+            for phase, h in enumerate((pre, post)):
+                hc = h.astype(np.float64) - center
+                if pa is not None: values[s, phase, 0] = cosine(hc, pa-center)
+                if pb is not None: values[s, phase, 1] = cosine(hc, pb-center)
+                values[s, phase, 2] = values[s, phase, 0] - values[s, phase, 1]
+            applied_pair[s] = hook.applied
+            diag['contexts'][state] = {'tokens': length, 'edited_layers': np.flatnonzero(hook.applied).tolist(),
+                                       'update_projection': hook.deltas.tolist()}
+        results.append(values); margins.append(margin); ids.append(sid)
+        windows.append(window); applied.append(applied_pair); diagnostics.append(diag)
+        # Small checkpoint after each complete pair; no duplicated hidden-state cache.
+        np.savez_compressed(outdir / 'per_pair.npz', ids=np.array(ids), alignment=np.stack(results),
+                            margin=np.stack(margins), applied=np.stack(applied),
+                            window_mask=np.array([[i in w for i in range(layers)] for w in windows]))
+        write_json(outdir / 'checkpoint_details.json', diagnostics)
+        print(f'{dataset}: {len(ids)}/{len(candidates)} {sid}, Δmargin(s−)={margin[0,1]-margin[0,0]:+.3f}', flush=True)
+    if not results:
+        raise RuntimeError(f'{dataset}: no valid examples')
+    metadata = {'args': {k: str(v) if isinstance(v, Path) else v for k,v in vars(args).items()},
+                'checkpoint_origin': json.loads(config_path.read_text()),
+                'resumed_pairs': resumed_count,
+                'dataset': dataset, 'cached_responses': len(responses), 'reference_pool_n': refs.n,
+                'candidates': len(candidates), 'completed': len(ids), 'skipped': skipped,
+                'reference_convention': 'baseline s_minus, fixed leave-one-out class means and global center; b averages available full-answer token prototypes',
+                'selection': 'preexisting mean/sum/div C_recollapse intersected with cached 2k response IDs; no post-intervention selection',
+                'margin_convention': 'first divergent token logits b-a at prompt readout; not full-answer accuracy',
+                'input_sha256': {str(p.relative_to(ROOT)): digest(p) for p in (
+                    run/'hidden_states.npz', run/'tri_responses.jsonl', traj_path,
+                    ROOT/'src/ekc_trajectory_intervention.py', Path(__file__))},
+                'checks': {'zero_dose_matches_baseline_first_pair_all_contexts': True,
+                           'states_before_first_intervention_unchanged_all_pairs': True},
+                'pairs': diagnostics}
+    write_json(outdir / 'metadata.json', metadata)
+    summary = summarize_plot(outdir, dataset)
+    print(json.dumps(summary), flush=True)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--dataset', choices=(*DATASETS, 'all'), default='all')
+    p.add_argument('--root', type=Path, default=ROOT/'nc_out')
+    p.add_argument('--model_name', default='Qwen/Qwen2.5-7B-Instruct')
+    p.add_argument('--device', default='cuda:0')
+    p.add_argument('--torch_dtype', choices=('float16','bfloat16','float32'), default='bfloat16')
+    p.add_argument('--load_n_pairs', type=int, default=6000)
+    p.add_argument('--seed', type=int, default=42)
+    p.add_argument('--min_per_class', type=int, default=5)
+    p.add_argument('--scheme', choices=('mean','sum','div'), default='mean')
+    p.add_argument('--window_mode', choices=('late_recollapse_band','tau_down','tau_down_to_end','late_band'), default='late_recollapse_band')
+    p.add_argument('--late_recollapse_min_frac', type=float, default=.75)
+    p.add_argument('--lam', type=float, default=1.)
+    p.add_argument('--max_length', type=int, default=0)
+    p.add_argument('--n_pairs_max', type=int, default=0, help='0 = all eligible examples')
+    p.add_argument('--plot_only', action='store_true')
+    p.add_argument('--resume', action='store_true', help='Continue compatible per-pair checkpoints')
+    args = p.parse_args()
+    datasets = DATASETS if args.dataset == 'all' else (args.dataset,)
+    if not args.plot_only:
+        torch.manual_seed(args.seed)
+        tokenizer = AutoTokenizer.from_pretrained(args.model_name)
+        model = AutoModelForCausalLM.from_pretrained(args.model_name, torch_dtype=getattr(torch,args.torch_dtype),
+                                                    device_map=args.device, attn_implementation='eager')
+        model.eval()
+        for dataset in datasets:
+            run_dataset(args, dataset, model, tokenizer)
+    else:
+        for dataset in datasets:
+            summarize_plot(args.root/f'qwen_{dataset}_2k'/'intervention_alignment', dataset)
+    combined(args.root, datasets)
+
+if __name__ == '__main__':
     main()
