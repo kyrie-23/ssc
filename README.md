@@ -1,5 +1,16 @@
 # Evidence-Knowledge Competition in Language Models
 
+For standalone empirical class means from cached states (first-divergent-token
+and complete-answer classes), see [the empirical means guide](docs/empirical_means.md).
+For standalone s-minus flip/collapse labels with soft or a-div-token collapse
+matching, see [the behavioral filtering guide](docs/behavioral_filtering.md).
+For generation followed by final-prompt state extraction from identical tokenized
+inputs, see [the capture guide](docs/generation_capture.md).
+For a cleaning audit that preserves prompt construction and reports explicit
+exclusions/review flags, see [the cleaning guide](docs/cleaning_audit.md).
+For a complete 25-pair pilot and 2,000-pair collection workflow, see
+[the GPU command list](docs/run_commands.md).
+
 Code for reproducing the experiments in
 **"Knowing Without Saying: How Contextual Evidence Survives but Fails to Surface in Transformers"**.
 
