@@ -25,16 +25,21 @@ Install the optional original NC library (pinned version):
 python -m pip install -r requirements-nc.txt
 ```
 
-Read the output-head rows from your matching LOCAL Qwen checkpoint:
+Resolve the matching Qwen checkpoint through the Hugging Face cache (downloads
+the needed output-head shard if absent):
 
 ```bash
 python scripts/plot_cached_nc.py \
   --run_dir nc_out/hotpot_2000_full_readout \
-  --model_dir /path/to/Qwen2.5-7B-Instruct \
+  --model_name Qwen/Qwen2.5-7B-Instruct \
   --min_per_class 5 --n_shuffles 1 --seed 42 \
   --out_dir nc_out/hotpot_2000_full_readout/plots_nc_v1
 ```
 
+Use `--revision` if collection used a pinned revision. This performs no model
+inference, but a missing head shard can require a substantial download.
+Alternatively replace `--model_name ...` with `--model_dir` and a REAL local
+checkpoint directory; `/path/to/...` is only a placeholder.
 Use the checkpoint actually used for collection. The existing code's server
 default was `/jumbo/yaoqingyang/ckpts/Qwen2.5-7B-Instruct`; verify its identity
 before using it. Only requested `lm_head.weight` rows are loaded from safetensors,

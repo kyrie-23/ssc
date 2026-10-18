@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -12,7 +13,7 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'scripts'))
 from compute_empirical_means import build_pool, digest
 from plot_behavior_alignment import score_alignment
-from plot_cached_nc import class_selection
+from plot_cached_nc import class_selection, resolve_checkpoint
 from plot_cache_utils import CONTEXTS
 
 
@@ -38,6 +39,37 @@ def fixture(root):
 
 
 class CachedPlotTests(unittest.TestCase):
+    def test_missing_checkpoint_fails_before_creating_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            with self.assertRaisesRegex(ValueError,'actual checkpoint path'):
+                resolve_checkpoint(root/'missing')
+            result=subprocess.run([sys.executable,str(ROOT/'scripts/plot_cached_nc.py'),
+                '--run_dir',str(root),'--model_dir',str(root/'missing'),
+                '--out_dir',str(root/'plots')],capture_output=True,text=True)
+            self.assertNotEqual(result.returncode,0)
+            self.assertIn('actual checkpoint path',result.stderr)
+            self.assertFalse((root/'plots').exists())
+
+    def test_checkpoint_index_selects_output_head_shard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/'model.safetensors.index.json').write_text(json.dumps({'weight_map':{'lm_head.weight':'head.safetensors'}}))
+            with self.assertRaisesRegex(ValueError,'Missing output-head'):
+                resolve_checkpoint(root)
+            (root/'head.safetensors').touch()
+            self.assertEqual(resolve_checkpoint(root),root.resolve())
+
+    def test_hub_resolution_downloads_only_head_shard_at_index_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            snapshot=Path(tmp)/('a'*40); snapshot.mkdir()
+            index=snapshot/'model.safetensors.index.json'
+            index.write_text(json.dumps({'weight_map':{'lm_head.weight':'head.safetensors','model.layers.0.weight':'other.safetensors'}}))
+            with patch('huggingface_hub.hf_hub_download',side_effect=[str(index),str(snapshot/'head.safetensors')]) as download:
+                self.assertEqual(resolve_checkpoint(model_name='Qwen/test',revision='main'),snapshot)
+                self.assertEqual(download.call_count,2)
+                self.assertEqual(download.call_args.args,('Qwen/test','head.safetensors'))
+                self.assertEqual(download.call_args.kwargs['revision'],'a'*40)
     def test_leave_one_out_cosine_and_fixed_references(self):
         with tempfile.TemporaryDirectory() as tmp:
             ids,states,pools=fixture(Path(tmp))

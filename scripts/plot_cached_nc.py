@@ -46,6 +46,35 @@ def load_weights(args,tokens):
     return load_lm_head_rows(str(args.model_dir),tokens)
 
 
+def resolve_checkpoint(model_dir=None, model_name=None, revision=None):
+    """Resolve a real local checkpoint or explicitly requested Hub head shard."""
+    if model_name:
+        from huggingface_hub import hf_hub_download
+        from huggingface_hub.errors import EntryNotFoundError
+        try:
+            index=Path(hf_hub_download(model_name,'model.safetensors.index.json',revision=revision))
+        except EntryNotFoundError:
+            return Path(hf_hub_download(model_name,'model.safetensors',revision=revision)).parent
+        mapping=json.loads(index.read_text())['weight_map']
+        if 'lm_head.weight' not in mapping:
+            raise ValueError('Checkpoint has no separate lm_head.weight; expected untied output weights')
+        hf_hub_download(model_name,mapping['lm_head.weight'],revision=index.parent.name)
+        return index.parent
+    folder=Path(model_dir).expanduser().resolve()
+    if not folder.is_dir():
+        raise ValueError(f'Checkpoint directory does not exist: {folder}. '
+                         'Use the actual checkpoint path or --model_name Qwen/Qwen2.5-7B-Instruct.')
+    index=folder/'model.safetensors.index.json'
+    shard='model.safetensors'
+    if index.is_file():
+        shard=json.loads(index.read_text())['weight_map'].get('lm_head.weight')
+        if not shard:
+            raise ValueError('Checkpoint has no separate lm_head.weight')
+    if not (folder/shard).is_file():
+        raise ValueError(f'Missing output-head checkpoint shard: {folder/shard}')
+    return folder
+
+
 def draw(real,nulls,path,target,n,k):
     colors=('#2864B4','#D87516','#38943e')
     fig,axes=plt.subplots(3,3,figsize=(15,11),sharex=True)
@@ -75,7 +104,9 @@ def main():
     p.add_argument('--means_dir',type=Path)
     source=p.add_mutually_exclusive_group(required=True)
     source.add_argument('--model_dir',type=Path,help='Matching local model checkpoint; reads only lm_head rows')
+    source.add_argument('--model_name',help='Matching Hugging Face model ID; cache or download head shard')
     source.add_argument('--weights_npz',type=Path,help='Alternative: token_ids and matching output-head weights')
+    p.add_argument('--revision',help='Pinned Hugging Face revision for --model_name')
     p.add_argument('--min_per_class',type=int,default=5,help='Total class size for aggregate NC (not LOO)')
     p.add_argument('--n_shuffles',type=int,default=1)
     p.add_argument('--seed',type=int,default=42)
@@ -84,6 +115,14 @@ def main():
     args=p.parse_args()
     if args.out_dir.exists() or min(args.min_per_class,args.n_shuffles,args.tile_size)<1:
         p.error('Use a new output directory and positive counts')
+    try:
+        if args.weights_npz:
+            if not args.weights_npz.is_file():
+                raise ValueError(f'Missing weight archive: {args.weights_npz}')
+        else:
+            args.model_dir=resolve_checkpoint(args.model_dir,args.model_name,args.revision)
+    except (ValueError,KeyError) as exc:
+        p.error(str(exc))
     try:
         from get_nc import _run_nc_per_layer
     except ModuleNotFoundError as exc:
@@ -101,6 +140,8 @@ def main():
                 null='Permutation of example class labels; states and output-head rows fixed; class counts preserved',
                 cohort='Per-target class-size filter; same IDs across contexts, potentially different IDs between a and b',
                 inference='None; local checkpoint output weights only',
+                weight_source=dict(model_dir=str(args.model_dir),model_name=args.model_name,revision=args.revision,
+                                   weights_npz=str(args.weights_npz)),
                 source_hashes={str(path):digest(path) for path in [means/'metadata.json',
                     Path(__file__).with_name('get_nc.py'),
                     *[args.run_dir/'readouts'/(context+'.npz') for context in CONTEXTS]]})
