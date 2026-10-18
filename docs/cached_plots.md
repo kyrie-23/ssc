@@ -146,3 +146,54 @@ entry is omitted. These differences localize observed changes descriptively;
 they do not establish causal attribution or statistical onset. The final entry
 combines the last transformer block and final normalization, which cannot be
 separated using these cached scores. Bands remain ±1 SEM across examples.
+
+## NC metrics split by flip/collapse, with layer changes
+
+This is a NEW calculation from cached states, not a replacement y-axis on the
+cosine plot. NC metrics summarize whole sets, so class means and geometric
+statistics are recomputed WITHIN each behavior group and context. NC3/NC4 use
+the original output-head weights, not the fixed full-pool empirical prototypes.
+
+```bash
+python scripts/plot_behavior_nc.py \
+  --run_dir nc_out/hotpot_2000_full_readout \
+  --model_name Qwen/Qwen2.5-7B-Instruct \
+  --rule soft --min_per_class 5 --n_shuffles 1 \
+  --out_dir nc_out/hotpot_2000_full_readout/plots_behavior_nc_v1
+```
+
+For each a_div/b_div definition, keep ONLY classes with at least the requested
+count in BOTH behavior groups. At least two shared classes are required. The
+summary reports the prefilter behavior totals, all observed token counts, shared
+classes, retained counts and IDs. No silent lowering of thresholds or singleton
+classes. `--min_per_class 2` or 3 is an explicit exploratory sensitivity run;
+use a different output directory. This is a TOTAL within-group class count, not
+leave-one-out: aggregate NC estimates class centers from the same cohort.
+
+The class identities are identical between flip and collapse for each target;
+their class counts/proportions need not be equal. a and b analyses can retain
+different examples/classes, so do not interpret their metric differences as
+paired individual-example alignment. This analysis does not use the cosine
+plot's 93/14 matched subset; it starts with the audit's eligible behavior groups.
+
+Outputs for EACH target:
+
+- `nc_a.csv` / `nc_b.csv`: full original metric suite, real and shuffled labels,
+  both groups, all three contexts and layers (embedding entry excluded).
+- Four `nc_a_<metric>_layers.png` figures (and four corresponding b figures):
+  NC1 CDNV, NC3 duality error, NC3 output-head cosine, and NC4 agreement. Each
+  overlays flip/collapse levels and successive-layer changes across contexts.
+- `nc_a_layer_changes.csv` / `nc_b_layer_changes.csv`, cohort/label archives,
+  extracted classifier rows, and `summary.json` with explicit non-estimable status.
+
+Shuffling preserves class sizes within each behavior cohort, with the same
+permutation across layers/contexts. Dotted curves are the shuffle mean. No SEM
+bands are attached: these are aggregate geometric statistics, not means of
+independent per-example NC values. Context panels share scales but are not paired
+per-example contrasts. Changes localize the observed curve, not causal effects;
+the final returned state still combines the last block and final normalization.
+
+This CPU calculation can be slower than aggregate NC because it repeats the
+suite for both behavior groups. No new GPU inference is required. Reference
+coverage may be insufficient even though the behavioral groups are large; inspect
+`summary.json` first if figures are absent.
