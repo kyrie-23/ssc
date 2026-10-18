@@ -94,10 +94,19 @@ class CachedPlotTests(unittest.TestCase):
 
     def test_alignment_cli_writes_coverage_and_figure(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root=Path(tmp); fixture(root)
+            root=Path(tmp); ids,states,_=fixture(root)
+            # Old artifacts retain low-count sums even when saved eligibility
+            # was five. New default must actually admit these three-member classes.
+            for side,labels in (('a',np.repeat(np.arange(6).astype(str),3)),
+                                ('b',np.tile(np.arange(6).astype(str),3))):
+                pool=build_pool(states['s_minus'],ids,labels,5)
+                self.assertFalse(pool['eligible'].any())
+                np.savez(root/'means_sminus'/f'token_{side}.npz',**pool)
             cmd=[sys.executable,str(ROOT/'scripts/plot_behavior_alignment.py'),'--run_dir',str(root),'--out_dir',str(root/'plots')]
             subprocess.run(cmd,check=True,capture_output=True)
             report=json.loads((root/'plots/summary.json').read_text())
+            self.assertEqual(report['min_remaining'],[2,2])
+            self.assertEqual(report['saved_artifact_thresholds'],[5,5])
             self.assertEqual(report['coverage']['F_N']['plotted'],9)
             self.assertEqual(report['coverage']['C']['plotted'],9)
             self.assertTrue((root/'plots/alignment.png').stat().st_size>1000)

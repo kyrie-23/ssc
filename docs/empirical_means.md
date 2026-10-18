@@ -12,7 +12,7 @@ python scripts/compute_empirical_means.py \
   --answers nc_out/qwen_hotpot_2k/tri_responses.jsonl \
   --state s_minus \
   --tokenizer Qwen/Qwen2.5-7B-Instruct \
-  --min_per_class 5 \
+  --min_per_class 2 \
   --out_dir nc_out/qwen_hotpot_2k/empirical_means_v1
 ```
 
@@ -78,7 +78,8 @@ tokenizer provenance. Outputs require a new directory to prevent overwrites.
 For an independent query, an eligible mean is `sums[c] / counts[c]`. For a query
 that belongs to the reference class, remove its **original baseline** state and
 decrement the count before testing eligibility. Five remaining examples require
-six original members. `get_mean` implements this and returns `(None, count)` for
+six original members. The exploratory default is now two remaining references
+(three original members for a query in its reference class). `get_mean` implements this and returns `(None, count)` for
 an ineligible target; never substitute a zero vector. Keep references fixed when
 scoring intervened states. Optional leave-one-out centering must also exclude the
 query from `global_sum`/`n_reference` when it was a valid reference member.

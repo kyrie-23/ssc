@@ -86,8 +86,11 @@ b remains soft-matched. `--audit` and `--means_dir` accept alternative artifacts
 `alignment.png` has flip/collapse rows and three pairs of context panels. Each
 pair shows cosine to M[a]/M[b] and b−a. Both targets use the SAME examples across
 every context and plotted transformer state. References exclude the query's
-ORIGINAL s-minus state before checking minimum count (five remaining needs six
-original members). Reference pools remain separate gold-a/gold-b pools from the
+ORIGINAL s-minus state before checking minimum count. The exploratory default is
+two remaining references (three original members). The plotting default overrides
+older artifact thresholds of five without changing the saved files; all class
+sums and counts were retained. Set `--min_per_class 5` for the stricter comparison.
+Both saved and effective thresholds are reported. Reference pools remain separate gold-a/gold-b pools from the
 unfiltered s-minus collection, not pure context-independent answer embeddings.
 
 Outputs also include `summary.json` (behavior totals, reference coverage and
@@ -158,16 +161,16 @@ the original output-head weights, not the fixed full-pool empirical prototypes.
 python scripts/plot_behavior_nc.py \
   --run_dir nc_out/hotpot_2000_full_readout \
   --model_name Qwen/Qwen2.5-7B-Instruct \
-  --rule soft --min_per_class 5 --n_shuffles 1 \
-  --out_dir nc_out/hotpot_2000_full_readout/plots_behavior_nc_v1
+  --rule soft --min_per_class 2 --n_shuffles 1 \
+  --out_dir nc_out/hotpot_2000_full_readout/plots_behavior_nc_min2_v1
 ```
 
 For each a_div/b_div definition, keep ONLY classes with at least the requested
 count in BOTH behavior groups. At least two shared classes are required. The
 summary reports the prefilter behavior totals, all observed token counts, shared
-classes, retained counts and IDs. No silent lowering of thresholds or singleton
-classes. `--min_per_class 2` or 3 is an explicit exploratory sensitivity run;
-use a different output directory. This is a TOTAL within-group class count, not
+classes, retained counts and IDs. The exploratory default is two per class per
+group; singleton classes remain excluded. Compare with `--min_per_class 3` or 5
+in different output directories. This is a TOTAL within-group class count, not
 leave-one-out: aggregate NC estimates class centers from the same cohort.
 
 The class identities are identical between flip and collapse for each target;

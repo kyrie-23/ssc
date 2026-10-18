@@ -125,7 +125,7 @@ def main():
     parser.add_argument("--definition", choices=("both", "answer", "token"), default="both")
     parser.add_argument("--tokenizer", help="Exact tokenizer name/path used for collection; no model loaded")
     parser.add_argument("--tokenizer_revision", help="Pinned tokenizer revision, if applicable")
-    parser.add_argument("--min_per_class", type=int, default=5)
+    parser.add_argument("--min_per_class", type=int, default=2)
     args = parser.parse_args()
     if args.min_per_class < 1:
         parser.error("--min_per_class must be positive")

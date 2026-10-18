@@ -45,10 +45,11 @@ class BehaviorNCTests(unittest.TestCase):
             for i,row in enumerate(rows): row['cleaning']['labels']['group_soft']='F_N' if i%2==0 else 'C'
             path.write_text('\n'.join(map(json.dumps,rows)))
             cmd=[sys.executable,str(ROOT/'scripts/plot_behavior_nc.py'),'--run_dir',str(root),
-                 '--weights_npz',str(root/'weights.npz'),'--min_per_class','3','--out_dir',str(root/'plots')]
+                 '--weights_npz',str(root/'weights.npz'),'--out_dir',str(root/'plots')]
             result=subprocess.run(cmd,capture_output=True,text=True)
             self.assertEqual(result.returncode,0,result.stderr)
             report=json.loads((root/'plots/summary.json').read_text())
+            self.assertEqual(report['min_per_class_within_group'],2)
             for target in ('a','b'):
                 self.assertEqual(report['targets'][target]['n_common_classes'],3)
                 self.assertEqual(report['targets'][target]['groups']['C']['retained'],9)
@@ -60,7 +61,7 @@ class BehaviorNCTests(unittest.TestCase):
             for group in ('F_N','C'):
                 with np.load(root/'plots'/f'cohort_a_{group}.npz') as z:
                     np.testing.assert_array_equal(np.sort(z['labels']),np.sort(z['shuffled'][0]))
-            cmd[cmd.index('--min_per_class')+1]='10';cmd[-1]=str(root/'empty')
+            cmd[-1]=str(root/'empty');cmd+=['--min_per_class','10']
             result=subprocess.run(cmd,capture_output=True,text=True)
             self.assertEqual(result.returncode,0,result.stderr)
             self.assertIn('not_estimable',json.loads((root/'empty/summary.json').read_text())['targets']['a']['status'])

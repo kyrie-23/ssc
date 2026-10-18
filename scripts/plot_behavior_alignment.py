@@ -62,11 +62,12 @@ def main():
     p.add_argument('--audit',type=Path,help='Defaults to run_dir/cleaning/audited.jsonl')
     p.add_argument('--definition',choices=('token','answer'),default='token')
     p.add_argument('--rule',choices=('soft','token'),default='soft')
-    p.add_argument('--min_per_class',type=int,help='Minimum remaining references after LOO; defaults to saved threshold')
+    p.add_argument('--min_per_class',type=int,default=2,
+                   help='Minimum remaining references after LOO (default: 2, overrides saved eligibility threshold)')
     p.add_argument('--centering',choices=('none','reference'),default='none')
     p.add_argument('--out_dir',type=Path,required=True)
     args=p.parse_args()
-    if args.out_dir.exists() or (args.min_per_class is not None and args.min_per_class<1):
+    if args.out_dir.exists() or args.min_per_class<1:
         p.error('Use a new output directory and a positive threshold')
     means_dir=args.means_dir or args.run_dir/'means_sminus'
     audit_path=args.audit or args.run_dir/'cleaning/audited.jsonl'
@@ -79,9 +80,9 @@ def main():
         raise ValueError('At least one transformer state is required')
     paths=[means_dir/f'{args.definition}_{side}.npz' for side in ('a','b')]
     pools=[load_pool(path,ids,statistics=True) for path in paths]
+    saved_thresholds=[int(pool['min_per_class']) for pool in pools]
     for pool in pools:
-        if args.min_per_class is not None:
-            pool['min_per_class']=np.array(args.min_per_class)
+        pool['min_per_class']=np.array(args.min_per_class)
     records=load_records(audit_path)
     if set(ids)!=set(records):
         raise ValueError('Audit and cache ID coverage differ')
@@ -137,6 +138,7 @@ def main():
     fig.tight_layout(rect=(0,0,1,.93)); fig.savefig(args.out_dir/'alignment.png',dpi=160); plt.close(fig)
     report=dict(coverage=coverage,definition=args.definition,rule=args.rule,centering=args.centering,
                 min_remaining=[int(pool['min_per_class']) for pool in pools],
+                saved_artifact_thresholds=saved_thresholds,
                 metric='Cosine to empirical hidden-state means; not raw token vectors or NC4',
                 cohort='Both targets finite at all plotted layers/contexts; same examples for both targets and gaps',
                 references='Separate gold-a/gold-b label pools from unfiltered baseline s-minus states',

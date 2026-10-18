@@ -39,6 +39,6 @@ fi
 # References use the unfiltered collection, not the selected flip/collapse cohort.
 "$PY" scripts/compute_empirical_means.py --states "$RUN/readouts/s_minus.npz" \
   --answers "$RUN/responses.jsonl" --state s_minus --definition both \
-  --tokenizer "$MODEL" --min_per_class 5 --out_dir "$RUN/means_sminus"
+  --tokenizer "$MODEL" --min_per_class 2 --out_dir "$RUN/means_sminus"
 
 echo "Complete. Inspect $RUN/cleaning/summary.json and $RUN/means_sminus/metadata.json"

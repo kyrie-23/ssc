@@ -83,7 +83,7 @@ def main():
     source.add_argument('--model_dir',type=Path)
     source.add_argument('--weights_npz',type=Path)
     p.add_argument('--revision')
-    p.add_argument('--min_per_class',type=int,default=5,help='Minimum per token class WITHIN EACH behavior group')
+    p.add_argument('--min_per_class',type=int,default=2,help='Minimum per token class WITHIN EACH behavior group (default: 2)')
     p.add_argument('--n_shuffles',type=int,default=1)
     p.add_argument('--seed',type=int,default=42)
     p.add_argument('--tile_size',type=int,default=1024)
