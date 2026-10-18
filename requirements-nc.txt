@@ -1,0 +1,2 @@
+# Optional: preserve the original NC metric implementation for cached plotting.
+neural_collapse @ git+https://github.com/rhubarbwu/neural-collapse.git@c05a0b80d6bc6e8e2e102f2180f1f33b2c9605fd

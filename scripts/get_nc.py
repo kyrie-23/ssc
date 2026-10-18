@@ -21,22 +21,8 @@ _SRC = os.path.join(_ROOT, "src")
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
-from multihop_data_loader import load_samples
-from layer_tri_support import _auto_max_length
-from tri_support_construction import build_tri_support_triplets
-from evidence_knowledge_competition import (
-    rebuild_triplet_with_explicit_gold_b,
-    load_responses_from_jsonl,
-    classify_pair,
-    classify_pair_token_collapse,
-    greedy_response,
-)
-from ekc_circuit_utils import (
-    candidate_first_div_token_ids,
-    find_decoder_layers,
-    find_lm_head,
-)
-from ekc_tuned_lens import capture_readout_hidden_states
+# Collection-only imports are local below, so cached NC analysis does not need
+# dataset loaders or the full experiment stack. Metric definitions are unchanged.
 
 try:
     import matplotlib
@@ -155,6 +141,9 @@ def _trip_record(
 
 
 def load_triplets(args: argparse.Namespace) -> List[Dict[str, Any]]:
+    from multihop_data_loader import load_samples
+    from tri_support_construction import build_tri_support_triplets
+    from evidence_knowledge_competition import rebuild_triplet_with_explicit_gold_b, load_responses_from_jsonl
     if args.tri_jsonl and os.path.isfile(args.tri_jsonl):
         print(f"Loading tri-support cache: {args.tri_jsonl}")
         responses = load_responses_from_jsonl(args.tri_jsonl)
@@ -247,6 +236,8 @@ def behavioral_label(
     a_div instead (classify_pair_token_collapse).
     O (other, neither) is kept as its own class either way.
     """
+    from evidence_knowledge_competition import classify_pair, classify_pair_token_collapse, greedy_response
+    from ekc_circuit_utils import candidate_first_div_token_ids
     if all(k in trip for k in ("p_response", "m_response", "s0_response")):
         p_resp = trip["p_response"]
         m_resp = trip["m_response"]
@@ -588,6 +579,9 @@ def plot_nc_curves(
 
 
 def main() -> None:
+    from layer_tri_support import _auto_max_length
+    from ekc_circuit_utils import candidate_first_div_token_ids, find_decoder_layers, find_lm_head
+    from ekc_tuned_lens import capture_readout_hidden_states
     args = parse_args()
     os.makedirs(args.out_dir, exist_ok=True)
 

@@ -1,0 +1,111 @@
+# NC and behavior-split alignment from the new collection
+
+These are separate measurements. NC3/NC4 below retain the original output-head
+definitions. Behavior alignment uses empirical hidden-state means and is not NC4.
+Neither command runs model inference or reconstructs prompts.
+
+All paths in the commands are relative to the repository root. Every generated
+file is saved inside the explicit `--out_dir`; inputs are read-only. Parent
+directories are created, but an existing output directory is rejected before
+any output is overwritten. Use a new suffix (for example `_v2`) when rerunning.
+With the commands below, the main figures are:
+
+- `nc_out/hotpot_2000_full_readout/plots_nc_v1/nc_a.png`
+- `nc_out/hotpot_2000_full_readout/plots_nc_v1/nc_b.png`
+- `nc_out/hotpot_2000_full_readout/plots_cosine_token_soft_v1/alignment.png`
+
+Each output folder also contains its own `summary.json`; the two summaries do
+not collide. Plot artifacts remain under the existing git-ignored `nc_out/`.
+
+## Original NC suite for a_div and b_div
+
+Install the optional original NC library (pinned version):
+
+```bash
+python -m pip install -r requirements-nc.txt
+```
+
+Read the output-head rows from your matching LOCAL Qwen checkpoint:
+
+```bash
+python scripts/plot_cached_nc.py \
+  --run_dir nc_out/hotpot_2000_full_readout \
+  --model_dir /path/to/Qwen2.5-7B-Instruct \
+  --min_per_class 5 --n_shuffles 1 --seed 42 \
+  --out_dir nc_out/hotpot_2000_full_readout/plots_nc_v1
+```
+
+Use the checkpoint actually used for collection. The existing code's server
+default was `/jumbo/yaoqingyang/ckpts/Qwen2.5-7B-Instruct`; verify its identity
+before using it. Only requested `lm_head.weight` rows are loaded from safetensors,
+not the full model. Alternatively, `--weights_npz` accepts `token_ids` and
+`weights` arrays. Checkpoint loading currently follows the existing un-tied
+lm_head reader; other architectures may require a different weight loader.
+
+Outputs: `nc_a.png`, `nc_b.png`, all real/null metrics in `nc_a.csv`/`nc_b.csv`,
+reproducible shuffled labels, classifier-row caches, and a coverage/provenance
+summary. Solid curves are real labels; dotted curves are shuffled labels (mean
+across permutations if `--n_shuffles` exceeds one). The SAME permutation is used
+across layers and contexts for each shuffle. Label counts, states and classifier
+rows remain fixed; prompts/questions are never shuffled. One permutation matches
+the historical baseline design but is not a statistical significance test.
+
+Class identities come from the new token pools. All behaviors enter aggregate
+NC. Minimum size is TOTAL class count, as in the old NC code, not remaining LOO
+count. All three contexts use the same IDs for each target. a and b may have
+different retained cohorts; their counts and IDs are saved. NC class statistics
+are recomputed within EACH context, unlike fixed-reference cosine below.
+
+Metrics reuse `get_nc.py` without formula changes: NC1 CDNV, VCI, mean-norm
+variance, ETF error, log-kernel variance, duality error, NC4 agreement, and NC3
+cosine. The last state may include final normalization. Undefined embedding-stage
+metrics remain nonfinite/missing; they are never replaced by zeros. Changing input
+chat formatting from historical runs means these are a fresh measurement, not a
+guaranteed numerical reproduction of old plots. Large reference dimensions can
+make VCI/SVD slow on CPU; limit BLAS threads appropriately for your machine.
+
+## Empirical-prototype cosine split by behavior
+
+```bash
+python scripts/plot_behavior_alignment.py \
+  --run_dir nc_out/hotpot_2000_full_readout \
+  --definition token --rule soft --centering none \
+  --out_dir nc_out/hotpot_2000_full_readout/plots_cosine_token_soft_v1
+```
+
+The script reads `cleaning/audited.jsonl`, respects its per-rule eligibility,
+and uses fixed baseline s-minus reference means for all contexts. It does not
+recompute or alter behavior labels. `--rule token` uses token-collapse labels;
+b remains soft-matched. `--audit` and `--means_dir` accept alternative artifacts.
+
+`alignment.png` has flip/collapse rows and three pairs of context panels. Each
+pair shows cosine to M[a]/M[b] and b−a. Both targets use the SAME examples across
+every context and plotted transformer state. References exclude the query's
+ORIGINAL s-minus state before checking minimum count (five remaining needs six
+original members). Reference pools remain separate gold-a/gold-b pools from the
+unfiltered s-minus collection, not pure context-independent answer embeddings.
+
+Outputs also include `summary.json` (behavior totals, reference coverage and
+matched IDs), `per_example.npz` (all scores/counts, including ineligible cases),
+and `per_layer.csv`. Bands are ±1 SEM across examples, not inferential confidence
+intervals; no significance claims are computed. Embedding-stage scores remain
+in data but are omitted from curves/finite-coverage matching. Zero-norm target
+scores are missing, never zero-filled. Empty cohorts are explicitly marked.
+
+Raw cosine is default. Use `--centering reference` for a sensitivity plot:
+subtract a common layerwise baseline reference mean from query and targets,
+excluding the query. Centering is estimated from the intersection of valid a/b
+reference members, never a behavior-specific subset. Raw cosine may reflect
+shared residual-stream components as well as answer-specific differences.
+
+For complete-answer prototypes at a smaller threshold, no GPU work is needed:
+
+```bash
+python scripts/plot_behavior_alignment.py \
+  --run_dir nc_out/hotpot_2000_full_readout \
+  --definition answer --rule soft --min_per_class 2 --centering none \
+  --out_dir nc_out/hotpot_2000_full_readout/plots_cosine_answer_min2_v1
+```
+
+Always inspect matched counts before interpreting a curve; methods/thresholds
+can select different examples. Plotters require new output directories.
