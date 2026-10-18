@@ -102,7 +102,7 @@ class CachedPlotTests(unittest.TestCase):
             self.assertEqual(report['coverage']['C']['plotted'],9)
             self.assertTrue((root/'plots/alignment.png').stat().st_size>1000)
             self.assertEqual({p.name for p in (root/'plots').iterdir()},
-                             {'alignment.png','per_example.npz','per_layer.csv','summary.json'})
+                             {'alignment.png','per_example.npz','per_layer.csv','summary.json','layer_diagnostics'})
             previous=(root/'plots/summary.json').read_bytes()
             self.assertNotEqual(subprocess.run(cmd,capture_output=True).returncode,0)
             self.assertEqual((root/'plots/summary.json').read_bytes(),previous)

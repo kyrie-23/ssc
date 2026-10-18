@@ -11,7 +11,7 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 
 from compute_empirical_means import digest, get_mean, load_records
-from plot_cache_utils import CONTEXTS, finite_stats, load_pool, load_readouts
+from plot_cache_utils import CONTEXTS, finite_stats, label_layers, load_pool, load_readouts
 
 
 def cosine(h, target):
@@ -124,7 +124,7 @@ def main():
                 ax=axes[row,2*s+k]
                 ax.set_title(f'{group} · {context} · n={keep.sum()}\n'+('a and b alignment' if k==0 else 'b − a gap'))
                 ax.axhline(0,color='black',lw=.5); ax.grid(alpha=.2)
-                ax.set_xlabel('State index (last includes final norm)')
+                label_layers(ax,x)
                 if keep.any(): ax.legend()
                 else: ax.text(.5,.5,'No matched eligible examples',ha='center',transform=ax.transAxes)
     # Share scales across behavior groups and contexts for comparable panels.
@@ -144,6 +144,8 @@ def main():
                 hashes={str(path):digest(path) for path in [audit_path,means_dir/'metadata.json',*paths,
                     *[args.run_dir/'readouts'/(context+'.npz') for context in CONTEXTS]]})
     (args.out_dir/'summary.json').write_text(json.dumps(report,indent=2)+'\n')
+    from plot_layer_diagnostics import render
+    render(args.out_dir/'per_example.npz',args.out_dir/'layer_diagnostics',report)
     print(json.dumps(coverage,indent=2))
 
 

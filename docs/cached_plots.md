@@ -114,3 +114,35 @@ python scripts/plot_behavior_alignment.py \
 
 Always inspect matched counts before interpreting a curve; methods/thresholds
 can select different examples. Plotters require new output directories.
+
+## Locate divergence by layer without recomputing scores
+
+Existing cosine plots already use layer depth on the x-axis. Updated plots label
+every integer layer and shade the final output, which also includes final norm.
+New cosine runs also produce a `layer_diagnostics/` subdirectory. To replot your
+EXISTING centered result without reading large reference caches or rescoring:
+
+```bash
+python scripts/plot_layer_diagnostics.py \
+  --scores_dir nc_out/hotpot_2000_full_readout/plots_cosine_token_soft_centered_v1 \
+  --out_dir nc_out/hotpot_2000_full_readout/plots_centered_layers_v1
+```
+
+This reads only the saved `per_example.npz` and optional summary. Outputs:
+
+- `layer_gaps.png`: flip/collapse gap curves overlaid, plus change in b−a gap
+  between successive layers, for each context.
+- `target_layer_changes.png`: changes in a and b alignment separately, split
+  by group/context. This distinguishes stronger a alignment from weaker b.
+- `context_contrasts.png`: paired `(b−a)_s− − (b−a)_s+` and
+  `(b−a)_s− − (b−a)_s₀`, plus their layerwise changes. A pattern common to all
+  contexts cancels; the same examples contribute to each paired difference.
+- `layer_diagnostics.csv` and `.json`: numerical summaries, counts, IDs,
+  score-file hash and indexing conventions.
+
+Layer ℓ means the returned output after block ℓ. A change at ℓ is alignment(ℓ)
+minus alignment(ℓ−1); the first reported transition is layer 1 → 2. The embedding
+entry is omitted. These differences localize observed changes descriptively;
+they do not establish causal attribution or statistical onset. The final entry
+combines the last transformer block and final normalization, which cannot be
+separated using these cached scores. Bands remain ±1 SEM across examples.

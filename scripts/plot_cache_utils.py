@@ -7,6 +7,17 @@ from compute_empirical_means import validate_ids
 CONTEXTS = ('s_minus', 's_plus', 's_null')
 
 
+def label_layers(ax, layers):
+    """Integer outputs of transformer blocks; final returned state includes norm."""
+    layers=np.asarray(layers)
+    ax.set_xticks(layers)
+    ax.tick_params(axis='x',labelsize=6 if len(layers)>12 else 9,
+                   labelrotation=90 if len(layers)>12 else 0)
+    if len(layers):
+        ax.axvspan(layers[-1]-.25,layers[-1]+.25,color='gray',alpha=.1)
+    ax.set_xlabel('Layer output (last includes final norm)',fontsize=9)
+
+
 def load_readouts(run_dir):
     states, ids = {}, None
     for context in CONTEXTS:

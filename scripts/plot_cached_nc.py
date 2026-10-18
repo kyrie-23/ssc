@@ -12,7 +12,7 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 
 from compute_empirical_means import digest
-from plot_cache_utils import CONTEXTS, load_pool, load_readouts
+from plot_cache_utils import CONTEXTS, label_layers, load_pool, load_readouts
 
 PANELS = (('nc1_cdnv','NC1 CDNV'),('nc1_log','NC1 late layers (log)'),
           ('vci','VCI'),('norms_var','Class-mean norm variance'),
@@ -91,7 +91,7 @@ def draw(real,nulls,path,target,n,k):
             ax.plot(layers[select],avg[select],color=color,ls=':',lw=1.5)
         if key=='nc1_log': ax.set_yscale('log')
         ax.set_title(title); ax.grid(alpha=.2)
-        ax.set_xlabel('State index (last includes final norm)')
+        label_layers(ax,layers[select])
     axes[0,0].legend()
     fig.suptitle(f'NC suite · {target}_div gold-token classes · N={n}, K={k}\n'
                  'Solid: real labels; dotted: shuffled-label mean; same examples across contexts')
