@@ -133,6 +133,12 @@ python scripts/plot_layer_diagnostics.py \
 
 This reads only the saved `per_example.npz` and optional summary. Outputs:
 
+- `empirical_a_layers.png` and `empirical_b_layers.png`: the SAME layout as
+  behavior-split NC figures (groups overlaid, contexts in columns, layerwise
+  changes below), but tracking per-example cosine to fixed empirical M[a] and
+  M[b]. For token-class input these are first-divergent-token prototypes; they
+  are NOT output-head vectors. Saved centering and matched cohort are preserved.
+
 - `layer_gaps.png`: flip/collapse gap curves overlaid, plus change in b−a gap
   between successive layers, for each context.
 - `target_layer_changes.png`: changes in a and b alignment separately, split
@@ -149,6 +155,20 @@ entry is omitted. These differences localize observed changes descriptively;
 they do not establish causal attribution or statistical onset. The final entry
 combines the last transformer block and final normalization, which cannot be
 separated using these cached scores. Bands remain ±1 SEM across examples.
+
+For your centered minimum-two scores, use:
+
+```bash
+python scripts/plot_layer_diagnostics.py \
+  --scores_dir nc_out/hotpot_2000_full_readout/plots_cosine_centered_min2_v1 \
+  --out_dir nc_out/hotpot_2000_full_readout/plots_empirical_targets_min2_v1
+```
+
+No model loading, large reference-cache reading, or score recomputation is
+needed. Both target figures use the SAME joint-coverage examples. These counts
+can differ from the NC figures, which recompute statistics within shared classes
+in each behavior group rather than using fixed full-pool leave-one-out references.
+There is no shuffled-reference baseline added by this replot command.
 
 ## NC metrics split by flip/collapse, with layer changes
 

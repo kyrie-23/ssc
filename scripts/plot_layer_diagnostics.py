@@ -67,6 +67,28 @@ def render(scores_path,out_dir,metadata=None):
     x=np.arange(1,scores.shape[-1]); dx=x[1:]
     out_dir.mkdir(parents=True,exist_ok=True)
     rows=[]; coverage={}
+    # Same layout as behavior NC figures, but scores here are individual-query
+    # cosines to FIXED empirical hidden-state means, never output-head rows.
+    definition=(metadata or {}).get('definition','unspecified')
+    centering=(metadata or {}).get('centering','unspecified')
+    for metric,target in enumerate(('a','b')):
+        target_name=f'M[{target}_div]' if definition=='token' else f'M[{target}]'
+        fig,axes=plt.subplots(2,3,figsize=(19,9),squeeze=False)
+        for s,context in enumerate(CONTEXTS):
+            total=0
+            for (group,name),color in zip(GROUPS,('#2864B4','#b23a48')):
+                keep=(groups==group)&eligible
+                total+=int(keep.sum())
+                label=f'{name} (n={keep.sum()})'
+                curve(axes[0,s],x,scores[keep,s,metric],label,color)
+                curve(axes[1,s],dx,delta[keep,s,metric],label,color)
+            decorate(axes[0,s],x,context+' · alignment to '+target_name,total)
+            decorate(axes[1,s],dx,context+' · change from previous layer',total)
+        shared_limits(list(axes[0]));shared_limits(list(axes[1]))
+        fig.suptitle(f'Cosine to empirical {target_name} · Flip versus collapse · {definition} classes\n'
+                     f'Fixed baseline s− references; leave-one-out; centering: {centering}; bands ±1 SEM')
+        fig.tight_layout(rect=(0,0,1,.92))
+        fig.savefig(out_dir/f'empirical_{target}_layers.png',dpi=160);plt.close(fig)
     # Directly compare the two behavior groups and their layer-to-layer changes.
     fig,axes=plt.subplots(2,3,figsize=(19,9),squeeze=False)
     for s,context in enumerate(CONTEXTS):
@@ -118,6 +140,8 @@ def render(scores_path,out_dir,metadata=None):
     with (out_dir/'layer_diagnostics.csv').open('w') as stream:
         writer=csv.DictWriter(stream,fieldnames=rows[0].keys());writer.writeheader();writer.writerows(rows)
     report=dict(coverage=coverage,scores_sha256=digest(Path(scores_path)),source_metadata=metadata,
+                target_figures=['empirical_a_layers.png','empirical_b_layers.png'],
+                target_metric='Saved per-example cosine to fixed empirical class means, not NC3 output-head rows; no new scores computed',
                 layer_mapping='Index ℓ = output after transformer block ℓ; final returned entry also includes final norm. Embedding index 0 omitted.',
                 change_mapping='Change at ℓ uses ℓ−1 → ℓ, starting at 2; not a causal attribution to that block.',
                 uncertainty='±1 SEM of per-example quantities; no onset/significance test; groups can contain repeated token classes',

@@ -110,6 +110,10 @@ class CachedPlotTests(unittest.TestCase):
             self.assertEqual(report['coverage']['F_N']['plotted'],9)
             self.assertEqual(report['coverage']['C']['plotted'],9)
             self.assertTrue((root/'plots/alignment.png').stat().st_size>1000)
+            for target in ('a','b'):
+                self.assertGreater((root/'plots/layer_diagnostics'/f'empirical_{target}_layers.png').stat().st_size,1000)
+            layers=json.loads((root/'plots/layer_diagnostics/layer_diagnostics.json').read_text())
+            self.assertEqual(layers['coverage']['F_N']['n'],report['coverage']['F_N']['plotted'])
             self.assertEqual({p.name for p in (root/'plots').iterdir()},
                              {'alignment.png','per_example.npz','per_layer.csv','summary.json','layer_diagnostics'})
             previous=(root/'plots/summary.json').read_bytes()
