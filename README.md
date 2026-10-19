@@ -12,6 +12,8 @@ For a complete 25-pair pilot and 2,000-pair collection workflow, see
 [the GPU command list](docs/run_commands.md).
 For the NC suite with shuffled-label controls and behavior-split empirical
 cosine plots on the new caches, see [cached plotting](docs/cached_plots.md).
+For the one-example component-interchange discovery experiment, see
+[the causal pilot guide](docs/single_example_causal_pilot.md).
 
 Code for reproducing the experiments in
 **"Knowing Without Saying: How Contextual Evidence Survives but Fails to Surface in Transformers"**.
