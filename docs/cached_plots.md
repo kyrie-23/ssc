@@ -220,3 +220,26 @@ This CPU calculation can be slower than aggregate NC because it repeats the
 suite for both behavior groups. No new GPU inference is required. Reference
 coverage may be insufficient even though the behavioral groups are large; inspect
 `summary.json` first if figures are absent.
+
+## Overlay a_div and b_div NC3 within each behavior group
+
+Replot existing behavior-NC CSVs without inference or NC recomputation:
+
+```bash
+python scripts/plot_nc3_target_overlay.py \
+  --nc_dir nc_out/hotpot_2000_full_readout/plots_behavior_nc_min2_v1 \
+  --out_dir nc_out/hotpot_2000_full_readout/plots_nc3_target_overlay_v1
+```
+
+`nc3_targets.png` has flip/collapse rows, context columns, and a_div/b_div curves
+overlaid per panel. `nc3_target_changes.png` shows successive-layer changes.
+Solid lines use real labels; dotted lines use the mean shuffled-label value.
+The default is NC3 output-head mean cosine; `--metric nc3_dual_error` plots the
+other NC3 measure in a separate output directory. These are not empirical-query
+prototype cosines. Per-target n and K are shown in every legend and the summary.
+
+Use the ACTUAL directory containing your saved `nc_a.csv` and `nc_b.csv`; if you
+ran the `_v2` command, replace `_v1` accordingly. Original target-specific cohorts
+are preserved. Because a/b cohorts/classes can differ, the overlay is descriptive
+and does not establish competition within the same examples. No a−b subtraction
+or paired uncertainty is calculated.
