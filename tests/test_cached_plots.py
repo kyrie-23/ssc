@@ -30,7 +30,7 @@ def fixture(root):
     for side,labels in (('a',np.repeat(['2','3','4'],6)),('b',np.tile(['5','6','7'],6))):
         pool=build_pool(baseline,ids,labels,5); pools.append(pool)
         np.savez(means/f'token_{side}.npz',**pool)
-    (means/'metadata.json').write_text(json.dumps(dict(state='s_minus',inputs={'baseline':digest(root/'readouts/s_minus.npz')})))
+    (means/'metadata.json').write_text(json.dumps(dict(state='s_minus',token_convention_id='answer_start_no_added_space_v2',inputs={'baseline':digest(root/'readouts/s_minus.npz')})))
     (root/'cleaning').mkdir()
     rows=[dict(id=sid,cleaning=dict(labels={'group_soft':'F_N' if i<9 else 'C'},eligible={'soft':True})) for i,sid in enumerate(ids)]
     (root/'cleaning/audited.jsonl').write_text('\n'.join(map(json.dumps,rows)))

@@ -13,6 +13,7 @@ from pathlib import Path
 import unicodedata
 
 import numpy as np
+from answer_tokenization import TOKEN_CONVENTION, answer_tokens, divergent_pair
 
 
 def canonical_answer(text):
@@ -23,15 +24,8 @@ def canonical_answer(text):
 
 
 def first_divergent_tokens(tokenizer, a, b):
-    """Repository convention: leading space, no special tokens; no EOS fallback."""
-    aa = tokenizer.encode(" " + a.strip(), add_special_tokens=False) or tokenizer.encode(a.strip(), add_special_tokens=False)
-    bb = tokenizer.encode(" " + b.strip(), add_special_tokens=False) or tokenizer.encode(b.strip(), add_special_tokens=False)
-    pos = 0
-    while pos < min(len(aa), len(bb)) and aa[pos] == bb[pos]:
-        pos += 1
-    if pos == len(aa) or pos == len(bb):
-        return -1, -1
-    return int(aa[pos]), int(bb[pos])
+    """Answer-start tokens without an artificial leading space; no EOS fallback."""
+    return divergent_pair(answer_tokens(tokenizer,a),answer_tokens(tokenizer,b))[1:]
 
 
 def load_records(path):
@@ -157,6 +151,7 @@ def main():
     definitions = ("answer", "token") if args.definition == "both" else (args.definition,)
     labels = {definition: {side: [None] * len(ids) for side in ("a", "b")} for definition in definitions}
     exclusions = []
+    legacy_label_mismatches = 0
     for i, sid in enumerate(ids):
         reason = None
         rec = records.get(sid)
@@ -176,10 +171,10 @@ def main():
         if "answer" in definitions:
             labels["answer"]["a"][i], labels["answer"]["b"][i] = a, b
         if needs_tokens:
-            # Preserve original spelling/spacing convention for token identity.
+            # Saved Y/token_ids may use the legacy convention; never reuse them.
             ta, tb = first_divergent_tokens(tokenizer, rec["gold_a"], rec["gold_b"])
             if saved_tokens is not None and int(saved_tokens[i]) != tb:
-                raise ValueError(f"{sid}: b_div disagrees with saved labels; check answers/tokenizer")
+                legacy_label_mismatches += 1
             if ta < 0 or tb < 0:
                 exclusions.append(dict(id=sid, definition="token", reason="no_divergent_token"))
             else:
@@ -200,7 +195,9 @@ def main():
                     min_per_class=args.min_per_class, pools=reports, exclusions=exclusions,
                     reference_convention="Separate gold-a and gold-b pools, same selected context; no response filtering",
                     answer_normalization="NFC + collapsed whitespace; case/punctuation preserved; no alias merging",
-                    token_convention="Leading space, no special tokens; strict-prefix pairs excluded only from token means",
+                    token_convention="Answer start, no added space or special tokens; strict-prefix pairs excluded from token means",
+                    token_convention_id=TOKEN_CONVENTION,
+                    legacy_saved_label_mismatches=legacy_label_mismatches,
                     means="Raw arithmetic layerwise hidden-state means; no normalization or centering",
                     position="Inherited from input cache; expected final prompt token; not verified by this script",
                     layers="Inherited cache indices; final entry may include final model normalization",

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Cosine to fixed empirical a/b prototypes, split by new behavioral labels."""
 import argparse
+from answer_tokenization import require_current_convention, TOKEN_CONVENTION
 import csv
 import json
 from pathlib import Path
@@ -72,6 +73,7 @@ def main():
     means_dir=args.means_dir or args.run_dir/'means_sminus'
     audit_path=args.audit or args.run_dir/'cleaning/audited.jsonl'
     metadata=json.loads((means_dir/'metadata.json').read_text())
+    if args.definition=='token': require_current_convention(metadata)
     baseline_path=args.run_dir/'readouts/s_minus.npz'
     if metadata['state']!='s_minus' or digest(baseline_path) not in metadata['inputs'].values():
         raise ValueError('References must come from this exact baseline s-minus cache')
@@ -84,6 +86,8 @@ def main():
     for pool in pools:
         pool['min_per_class']=np.array(args.min_per_class)
     records=load_records(audit_path)
+    if args.rule=='token' and any(r['cleaning']['labels'].get('token_convention_id')!=TOKEN_CONVENTION for r in records.values()):
+        raise ValueError('Legacy token behavior labels: rerun audit_cleaning.py in a new directory')
     if set(ids)!=set(records):
         raise ValueError('Audit and cache ID coverage differ')
     labels=np.array([records[sid]['cleaning']['labels']['group_'+args.rule] for sid in ids])

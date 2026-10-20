@@ -29,7 +29,7 @@ from the original reduced-precision model. Supported architectures are Qwen2,
 Llama and Mistral with separate output weights.
 
 The primary readout is mean gold-answer-token logit(b) minus mean token logit(a),
-using the repository's leading-space gold encoding. Repeated tokens retain their
+using answer-start encoding with no added leading space. Repeated tokens retain their
 multiplicity. This is a fixed-position readout, not autoregressive full-answer
 likelihood. A recollapse has an intermediate positive peak exceeding
 `--min_peak_margin` (default 0.5 logits) and a negative final margin. Use zero to
@@ -39,11 +39,12 @@ or representative examples.
 
 The first-divergent-token margin is also recorded independently. Ranked candidates
 prioritize cases that recollapse under BOTH readouts, have immediate divergence in
-leading-space and bare encodings, and whose a_div matches the actual first emitted
-token under s-plus and s-minus. This conservative pilot filter can return zero even
-when there are many descriptive recollapses. It does not validate an actual b
-continuation token, because a collapse never generates b; verify the tokenization
-against a b-producing continuation before the causal run if needed.
+answer-start encoding, and whose a_div matches the actual first emitted
+token under s-plus and s-minus. Both proposed answer tokenizations must also pass the saved prompt-boundary
+roundtrip check. This conservative pilot filter can return zero even
+when there are many descriptive recollapses. It verifies the proposed a/b tokenizations against the saved prompt boundary. A
+collapse does not actually generate b, so this remains a tokenizer check rather
+than an observed b response. See `tokenization_v2.md` for the migration audit.
 
 Outputs:
 

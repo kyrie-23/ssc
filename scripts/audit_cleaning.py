@@ -12,6 +12,7 @@ import numpy as np
 
 from compute_empirical_means import digest, load_records, validate_ids
 from filter_behavioral_cases import label_record, normalize_text, soft_match
+from answer_tokenization import TOKEN_CONVENTION
 
 
 def response_flags(record, labels):
@@ -177,7 +178,8 @@ def main():
                 exclude_review=args.exclude_review_flags)) for record in records.values()]
     report = summarize(rows, rules)
     report['configuration'] = {k: str(v) if isinstance(v, Path) else v for k,v in vars(args).items()}
-    report['schema_version'] = 1
+    report['schema_version'] = 2
+    report['token_convention_id'] = TOKEN_CONVENTION
     report['input_sha256'] = {str(path.resolve()): digest(path) for path in (args.answers,args.prompts,args.states) if path}
     report['script_sha256'] = {path.name: digest(path) for path in (Path(__file__),Path(__file__).with_name('filter_behavioral_cases.py'))}
     report['source_coverage'] = dict(prompt_records=None if prompts is None else len(prompts),

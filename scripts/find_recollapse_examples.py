@@ -12,6 +12,8 @@ import torch
 from compute_empirical_means import digest, load_records, validate_ids
 from filter_behavioral_cases import label_record, soft_match
 from plot_cached_nc import resolve_checkpoint
+from answer_tokenization import TOKEN_CONVENTION, answer_tokens
+from audit_answer_tokenization import boundary_check
 
 
 def assess(mean_margin, div_margin, min_peak=.5):
@@ -109,9 +111,8 @@ def main():
         if label_record(r)['group']!='C': reasons['not_exclusive_soft_collapse']+=1;continue
         if not soft_match(r.get('p_response',''),r['gold_a']) or soft_match(r.get('p_response',''),r['gold_b']):
             reasons['splus_not_exclusive_a']+=1;continue
-        # Preserve leading-space convention used in existing gold-token NC analysis.
-        aa=tokenizer.encode(' '+r['gold_a'].strip(),add_special_tokens=False)
-        bb=tokenizer.encode(' '+r['gold_b'].strip(),add_special_tokens=False)
+        aa=answer_tokens(tokenizer,r['gold_a'])
+        bb=answer_tokens(tokenizer,r['gold_b'])
         if not aa or not bb: reasons['empty_gold_tokens']+=1;continue
         j=next((j for j,(a,b) in enumerate(zip(aa,bb)) if a!=b),None)
         if j is None: reasons['no_two_divergent_tokens']+=1;continue
@@ -120,6 +121,11 @@ def main():
     tokens=sorted(all_tokens);weights=read_weight(folder,'lm_head.weight',tokens)
     lookup={t:i for i,t in enumerate(tokens)}
     results=[]
+    manifests={}
+    for path in sorted(args.run_dir.glob('example_*/s_minus/manifest.json')):
+        manifest=json.loads(path.read_text())
+        if str(manifest['id']) in manifests: raise ValueError('Duplicate manifest ID')
+        manifests[str(manifest['id'])]=manifest
     with torch.inference_mode():
         for i,r,aa,bb,j in candidates:
             h=normalized_states(states[i,1:],norm,config.rms_norm_eps)
@@ -137,9 +143,13 @@ def main():
             item['bare_first_tokens_differ']=bool(bare_a and bare_b and bare_a[0]!=bare_b[0])
             actual=r.get('m_token_ids') or [];support=r.get('p_token_ids') or []
             item['a_div_matches_actual_first_a']=bool(support and support[0]==aa[j])
+            manifest=manifests.get(str(r['id']))
+            item['boundary_checks']={side:boundary_check(tokenizer,manifest['input_ids'],r['gold_'+side])
+                if manifest is not None else 'missing_manifest' for side in ('a','b')}
             item['pilot_eligible']=bool(item['recollapse'] and item['div_recollapse'] and j==0
                 and item['bare_first_tokens_differ'] and item['a_div_matches_actual_first_a']
-                and actual and actual[0]==aa[j])
+                and actual and actual[0]==aa[j]
+                and all(v=='verified' for v in item['boundary_checks'].values()))
             results.append(item)
     ranked=sorted((r for r in results if r['recollapse']),
                   key=lambda r:(not r['pilot_eligible'],-r['peak_margin']))
@@ -156,9 +166,13 @@ def main():
         draw(ranked[:args.top_k],args.out_dir/'candidate_trajectories.png')
     summary=dict(n_input=len(ids),n_scanned=len(results),n_recollapse=len(ranked),
         n_pilot_eligible=sum(r['pilot_eligible'] for r in ranked),pre_scan_exclusions=dict(reasons),
+        candidate_check_failures={key:sum(not r[key] for r in ranked) for key in
+            ('div_recollapse','immediate_divergence','bare_first_tokens_differ','a_div_matches_actual_first_a')},
+        candidate_boundary_checks=dict(Counter(v for r in ranked for v in r['boundary_checks'].values())),
         selected_id=ranked[0]['id'] if ranked else None,
         min_peak_margin=args.min_peak_margin,model_source=source_name,revision=revision,
-        convention='Leading-space gold tokens; mean token LOGITS, not sequence likelihood. Final cached state already normalized.',
+        token_convention_id=TOKEN_CONVENTION,
+        convention='Answer-start gold tokens, NO added space; mean token LOGITS, not sequence likelihood. Final cached state already normalized.',
         selection='Baseline only; prioritize both-readout, immediate-divergence, actual-a-token-consistent recollapses, then largest mean peak.',
         caveat='If n_pilot_eligible=0, selected is descriptive only; do not automatically use for first-token suppression.',
         hashes={str(path):digest(path) for path in [run_path,response_path,cache,Path(__file__)]})

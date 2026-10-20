@@ -13,6 +13,7 @@ import matplotlib.pyplot as plt
 
 from compute_empirical_means import digest
 from plot_cache_utils import CONTEXTS, label_layers, load_pool, load_readouts
+from answer_tokenization import require_current_convention
 
 PANELS = (('nc1_cdnv','NC1 CDNV'),('nc1_log','NC1 late layers (log)'),
           ('vci','VCI'),('norms_var','Class-mean norm variance'),
@@ -131,6 +132,7 @@ def main():
         raise
     means=args.means_dir or args.run_dir/'means_sminus'
     metadata=json.loads((means/'metadata.json').read_text())
+    require_current_convention(metadata)
     if metadata['state']!='s_minus' or digest(args.run_dir/'readouts/s_minus.npz') not in metadata['inputs'].values():
         raise ValueError('Token class assignments must match this baseline cache')
     ids,states=load_readouts(args.run_dir)

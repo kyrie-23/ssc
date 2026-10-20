@@ -15,6 +15,7 @@ import matplotlib.pyplot as plt
 from compute_empirical_means import digest, load_records
 from plot_cache_utils import CONTEXTS, label_layers, load_pool, load_readouts
 from plot_cached_nc import load_weights, resolve_checkpoint
+from answer_tokenization import require_current_convention, TOKEN_CONVENTION
 
 METRICS=(('nc1_cdnv','NC1 CDNV'),('nc3_dual_error','NC3 duality error'),
          ('simcos_mean','NC3 mean cosine to output-head rows'),('nc4_agree','NC4 agreement'))
@@ -98,11 +99,14 @@ def main():
     means=args.means_dir or args.run_dir/'means_sminus'
     audit_path=args.audit or args.run_dir/'cleaning/audited.jsonl'
     metadata=json.loads((means/'metadata.json').read_text())
+    require_current_convention(metadata)
     if metadata['state']!='s_minus' or digest(args.run_dir/'readouts/s_minus.npz') not in metadata['inputs'].values():
         raise ValueError('Token memberships do not match this baseline cache')
     ids,states=load_readouts(args.run_dir)
     if states['s_minus'].shape[1]<3: raise ValueError('Need at least two transformer states')
     records=load_records(audit_path)
+    if args.rule=='token' and any(r['cleaning']['labels'].get('token_convention_id')!=TOKEN_CONVENTION for r in records.values()):
+        raise ValueError('Legacy token behavior labels: rerun audit_cleaning.py in a new directory')
     if set(ids)!=set(records): raise ValueError('Audit/cache ID coverage mismatch')
     groups=np.array([records[sid]['cleaning']['labels']['group_'+args.rule] for sid in ids])
     eligible=np.array([records[sid]['cleaning']['eligible'][args.rule] for sid in ids],bool)

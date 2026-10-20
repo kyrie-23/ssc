@@ -12,6 +12,7 @@ import string
 import numpy as np
 
 from compute_empirical_means import digest, first_divergent_tokens, load_records
+from answer_tokenization import TOKEN_CONVENTION, answer_tokens
 
 
 def normalize_text(text):
@@ -44,7 +45,7 @@ def classify(a_soft, b_soft, a_token=None, *, rule='soft'):
 
 
 def label_record(record, rules=('soft',), tokenizer=None):
-    result = {'id': str(record['id'])}
+    result = {'id': str(record['id']), 'token_convention_id': TOKEN_CONVENTION}
     a, b, response = (record.get(k) for k in ('gold_a', 'gold_b', 'm_response'))
     if not all(isinstance(v, str) for v in (a, b, response)):
         raise ValueError(f"{result['id']}: gold_a, gold_b, m_response must be strings")
@@ -80,8 +81,8 @@ def label_record(record, rules=('soft',), tokenizer=None):
         mt = bool(first == ad) if ad >= 0 else None
         result.update(a_div=ad, b_div=bd, response_first_token=first,
                       a_token_match=mt, response_token_source=source)
-        aa = tokenizer.encode(' ' + a.strip(), add_special_tokens=False)
-        bb = tokenizer.encode(' ' + b.strip(), add_special_tokens=False)
+        aa = answer_tokens(tokenizer, a)
+        bb = answer_tokens(tokenizer, b)
         result['answers_share_first_token'] = bool(aa and bb and aa[0] == bb[0])
     for rule in rules:
         group, reason = ('O', invalid) if invalid else classify(ma, mb, mt, rule=rule)
@@ -113,7 +114,7 @@ def main():
     if not records:
         p.error('No answer records found')
     labels = [label_record(r, rules, tok) for r in records.values()]
-    summary = dict(schema_version=1, n_records=len(labels), collapse_rules=list(rules),
+    summary = dict(schema_version=2, token_convention_id=TOKEN_CONVENTION, n_records=len(labels), collapse_rules=list(rules),
                    selection='s_minus only; no s_plus, s_null, or closed-book gates',
                    codes={'F_N': 'flip', 'C': 'collapse', 'O': 'ambiguous, unmatched, or invalid'},
                    soft_matching='Repository normalized substring match; not exact match or semantic entailment',

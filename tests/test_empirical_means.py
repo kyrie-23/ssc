@@ -9,6 +9,7 @@ import unittest
 import numpy as np
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'scripts' / 'compute_empirical_means.py'
+sys.path.insert(0,str(SCRIPT.parent))
 spec = importlib.util.spec_from_file_location('empirical_means', SCRIPT)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
@@ -42,8 +43,8 @@ class EmpiricalMeansTests(unittest.TestCase):
     def test_token_prefix_and_shared_token_classes(self):
         class Tokenizer:
             def encode(self, text, **kwargs):
-                return {' alpha': [1, 2], ' beta': [1, 3], ' prefix': [1],
-                        ' gamma': [1, 2, 4]}[text]
+                return {'alpha': [1, 2], 'beta': [1, 3], 'prefix': [1],
+                        'gamma': [1, 2, 4]}[text]
         tok = Tokenizer()
         self.assertEqual(module.first_divergent_tokens(tok, 'alpha', 'beta'), (2, 3))
         self.assertEqual(module.first_divergent_tokens(tok, 'prefix', 'alpha'), (-1, -1))

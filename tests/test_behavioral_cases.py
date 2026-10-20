@@ -18,7 +18,7 @@ class FakeTokenizer:
     def encode(self, text, **kwargs):
         return {' Paris': [1], ' Rome': [2], 'Paris': [1], 'Rome': [2],
                 'Paris extended': [1, 9], 'New York': [3, 4],
-                ' New York': [3, 4], ' New Jersey': [3, 5]}.get(text, [9])
+                ' New York': [3, 4], ' New Jersey': [3, 5], 'New Jersey':[3,5]}.get(text, [9])
 
 
 class BehavioralTests(unittest.TestCase):
