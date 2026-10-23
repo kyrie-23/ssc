@@ -12,7 +12,8 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 from answer_tokenization import TOKEN_CONVENTION
 from compute_empirical_means import digest
 from capture_suppression_batch import make_plan,main as capture_main
-from plot_suppression_batch_nc import select_classes,structural_metrics,main as plot_main
+from plot_suppression_batch_nc import select_classes,structural_metrics,main as plot_main,outcome_membership
+from plot_suppression_outcomes import coverage_report,main as outcome_main
 
 
 class BatchTests(unittest.TestCase):
@@ -50,6 +51,32 @@ class BatchTests(unittest.TestCase):
         keep,y,tokens=select_classes(np.array([1,1,2,3,3,3]),2)
         np.testing.assert_array_equal(keep,[True,True,False,True,True,True])
         np.testing.assert_array_equal(y,[0,0,1,1,1]);np.testing.assert_array_equal(tokens,[1,3])
+
+    def test_outcome_join_and_sparse_coverage(self):
+        ids=np.array(['x','y','z','w','v'])
+        outcomes=['F_N','C','F_N','O','C']
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            records=[dict(id=sid,baseline_group='C',outcomes={
+                'baseline':{'post_group':'C'},'D_lambda_1':{'post_group':label}}) for sid,label in zip(ids,outcomes)]
+            (root/'responses.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in reversed(records)))
+            labels=outcome_membership(root,ids,'D_lambda_1')
+            np.testing.assert_array_equal(labels,outcomes)
+            report=coverage_report(ids,{'a':np.array([1,1,1,2,2]),'b':np.array([3,4,5,6,4])},labels,2)
+            self.assertEqual(sum(r['n_raw'] for r in report.values()),5)
+            self.assertEqual(report['switched']['targets']['a']['n_examples'],2)
+            self.assertFalse(report['switched']['targets']['a']['estimable'])
+            self.assertEqual(report['other']['targets']['b']['n_classes'],0)
+            np.savez(root/'states.npz',ids=ids,groups=np.array(['C']*5),a_div=np.array([1,1,1,2,2]),b_div=np.array([3,4,5,6,4]))
+            (root/'status.json').write_text(json.dumps(dict(status='COMPLETE',token_convention_id=TOKEN_CONVENTION,
+                conditions=['baseline','D_lambda_1'])))
+            with patch.object(sys,'argv',['outcomes','--batch_dir',str(root),'--out_dir',str(root/'out')]):outcome_main()
+            summary=json.loads((root/'out/summary.json').read_text())
+            self.assertEqual(summary['status'],'COMPLETE')
+            self.assertTrue(all(r['status'].startswith('not_estimable') for r in summary['coverage'].values()))
+            records[0]['outcomes']['baseline']['post_group']='O'
+            (root/'responses.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in records))
+            with self.assertRaisesRegex(ValueError,'verified baseline collapse'):outcome_membership(root,ids,'D_lambda_1')
 
     def test_capture_checkpoint_and_resume_with_tiny_model(self):
         from transformers import Qwen2Config,Qwen2ForCausalLM
@@ -107,6 +134,18 @@ class BatchTests(unittest.TestCase):
             self.assertTrue((root/'plots/nc_a.png').exists())
             self.assertTrue((root/'plots/nc_b_changes.png').exists())
             self.assertEqual(json.loads((root/'plots/summary.json').read_text())['status'],'COMPLETE')
+            responses=[dict(id=str(i),baseline_group='C',outcomes={'baseline':{'post_group':'C'},
+                'D_lambda_1':{'post_group':'F_N' if i%2 else 'C'}}) for i in range(8)]
+            (root/'responses.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in responses))
+            with patch.object(sys,'argv',['plot','--batch_dir',str(root),'--outcome_group','switched',
+                    '--out_dir',str(root/'switched')]):plot_main()
+            subgroup=json.loads((root/'switched/summary.json').read_text())
+            self.assertEqual(subgroup['n_input'],4)
+            self.assertEqual(subgroup['targets']['a']['n_classes'],2)
+            self.assertEqual(subgroup['targets']['a']['ids'],['1','3','5','7'])
+            with patch.object(sys,'argv',['outcomes','--batch_dir',str(root),'--out_dir',str(root/'outcomes')]):outcome_main()
+            self.assertTrue((root/'outcomes/outcome_changes_b.png').exists())
+            self.assertTrue((root/'outcomes/stayed_collapsed/nc_a.csv').exists())
 
 
 if __name__=='__main__':unittest.main()

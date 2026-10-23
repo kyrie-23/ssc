@@ -9,7 +9,7 @@ import numpy as np
 import torch
 
 from answer_tokenization import TOKEN_CONVENTION
-from compute_empirical_means import digest,validate_ids
+from compute_empirical_means import digest,validate_ids,load_records
 from plot_cache_utils import label_layers
 
 PANELS=[('nc1_cdnv','NC1 augmented CDNV (fourth-power denominator)'),
@@ -24,6 +24,24 @@ def select_classes(tokens,threshold):
     retained=labels[counts>=threshold]
     keep=np.isin(tokens,retained)
     return keep,np.searchsorted(retained,tokens[keep]).astype(np.int64),retained
+
+
+OUTCOME_GROUPS={'switched':'F_N','stayed_collapsed':'C','other':'O'}
+
+
+def outcome_membership(batch_dir,ids,condition):
+    """Join saved soft behavioral labels by ID, never by response-file order."""
+    records=load_records(batch_dir/'responses.jsonl')
+    if set(records)!=set(ids.tolist()):raise ValueError('Response/state IDs differ')
+    labels=[]
+    for sid in ids:
+        record=records[sid]
+        if record['baseline_group']!='C' or record['outcomes']['baseline']['post_group']!='C':
+            raise ValueError('Outcome split requires verified baseline collapse')
+        label=record['outcomes'][condition]['post_group']
+        if label not in OUTCOME_GROUPS.values():raise ValueError(f'Unknown post group: {label}')
+        labels.append(label)
+    return np.array(labels)
 
 
 def structural_metrics(h,y,baseline):
@@ -47,7 +65,7 @@ def structural_metrics(h,y,baseline):
         pairwise_squared_distance_relative_change=ratio(np.linalg.norm(distances-db),np.linalg.norm(db)))
 
 
-def render(real,nulls,out,target,n,k):
+def render(real,nulls,out,target,n,k,cohort='baseline C recollapse cohort'):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
@@ -66,7 +84,7 @@ def render(real,nulls,out,target,n,k):
                 ax.plot(layers,avg,':',color=colors(index%10),alpha=.6)
         ax.set_title(title);label_layers(ax,layers);ax.grid(alpha=.2)
     axes[0,0].legend(fontsize=7)
-    fig.suptitle(f'{target}_div · baseline C recollapse cohort · N={n}, K={k}\n'
+    fig.suptitle(f'{target}_div · {cohort} · N={n}, K={k}\n'
         'Identical examples/classes; means recomputed per condition. Dotted: baseline/D shuffled-label means.')
     fig.tight_layout(rect=(0,0,1,.94));fig.savefig(out/f'nc_{target}.png',dpi=150);plt.close(fig)
     keys=[('nc1_cdnv','NC1'),('nc2_etf_error','NC2 ETF error'),('simcos_mean','NC3 cosine'),('nc4_agree','NC4 agreement')]
@@ -106,6 +124,8 @@ def main():
     p.add_argument('--seed',type=int,default=42)
     p.add_argument('--tile_size',type=int,default=1024)
     p.add_argument('--out_dir',type=Path,required=True)
+    p.add_argument('--outcome_group',choices=OUTCOME_GROUPS,help='Exploratory subgroup defined by post-intervention soft behavior')
+    p.add_argument('--outcome_condition',default='D_lambda_1',help='Condition defining the outcome subgroup; all curves use these SAME IDs')
     args=p.parse_args()
     if args.out_dir.exists() or args.min_per_class<2 or args.n_shuffles<1 or args.tile_size<1:
         p.error('New directory, min_per_class>=2 and positive shuffle/tile counts required')
@@ -117,6 +137,12 @@ def main():
     shape=conditions['baseline'].shape
     if shape[0]!=len(ids) or len(shape)!=3 or any(h.shape!=shape or not np.isfinite(h).all() for h in conditions.values()):raise ValueError('Batch dimensions/nonfinite states')
     if groups.shape!=(len(ids),) or np.any(groups!='C'):raise ValueError('This analysis expects the planned baseline collapse cohort')
+    n_batch=len(ids)
+    outcome_mask=None
+    if args.outcome_group:
+        if args.outcome_condition not in conditions:raise ValueError('Outcome condition absent from batch')
+        labels=outcome_membership(args.batch_dir,ids,args.outcome_condition)
+        outcome_mask=labels==OUTCOME_GROUPS[args.outcome_group]
     if args.source_run:
         plan=json.loads((args.batch_dir/'plan.json').read_text())
         if digest(args.source_run/'responses.jsonl') not in plan['hashes'].values():raise ValueError('Context source differs')
@@ -130,12 +156,16 @@ def main():
         weight_tokens=z['token_ids'];weights=z['weights']
     if len(set(weight_tokens.tolist()))!=len(weight_tokens) or weights.shape!=(len(weight_tokens),shape[-1]):raise ValueError('Invalid weights')
     lookup={int(t):i for i,t in enumerate(weight_tokens)}
-    from get_nc import _run_nc_per_layer
+    if outcome_mask is not None:
+        ids=ids[outcome_mask];tokens={s:t[outcome_mask] for s,t in tokens.items()}
+        conditions={c:h[outcome_mask] for c,h in conditions.items()}
     args.out_dir.mkdir(parents=True)
-    summary=dict(status='RUNNING',n_input=len(ids),baseline_groups={'C':len(ids)},targets={},
+    summary=dict(status='RUNNING',n_batch=n_batch,n_input=len(ids),baseline_groups={'C':len(ids)},targets={},
         conditions=list(conditions),min_per_class=args.min_per_class,n_shuffles=args.n_shuffles,
         class_policy='Fixed gold-token membership/threshold, same IDs across every condition; means recomputed per condition',
-        behavioral_policy='No post-treatment selection; baseline group C remains C even when output switches to b/other',
+        behavioral_policy=('Exploratory post-treatment subgroup; paired condition changes within subgroup, NOT a causal comparison between outcome groups'
+            if args.outcome_group else 'No post-treatment selection; baseline group C remains C even when output switches to b/other'),
+        outcome_group=args.outcome_group,outcome_condition=args.outcome_condition if args.outcome_group else None,
         null='Same per-example label permutations reused across conditions and all layers, preserving class counts',
         nc1='Unmodified augmented CDNV with fourth-power denominator. Scale-confounded; auxiliary spread/distance/norm columns provided.',
         nc4='Original restricted output-head vs nearest-condition-class-mean agreement; in-cohort, not held-out accuracy',
@@ -143,6 +173,8 @@ def main():
         post_groups=status['post_groups'],
         hashes={str(q):digest(q) for q in [args.batch_dir/'states.npz',args.batch_dir/'weights.npz',
             args.batch_dir/'status.json',Path(__file__),Path(__file__).with_name('get_nc.py')]})
+    if args.outcome_group:
+        summary['hashes'][str(args.batch_dir/'responses.jsonl')]=digest(args.batch_dir/'responses.jsonl')
     def save(): (args.out_dir/'summary.json').write_text(json.dumps(summary,indent=2)+'\n')
     save()
     try:
@@ -151,6 +183,7 @@ def main():
             info=dict(n_examples=int(keep.sum()),n_classes=len(retained),token_ids=retained.tolist(),ids=ids[keep].tolist())
             summary['targets'][side]=info
             if len(retained)<2:info['status']='not_estimable_fewer_than_two_classes';save();continue
+            from get_nc import _run_nc_per_layer
             W=torch.from_numpy(np.stack([weights[lookup[int(t)]] for t in retained])).float()
             perms=[np.random.default_rng(args.seed+i).permutation(y) for i in range(args.n_shuffles)]
             np.savez(args.out_dir/f'cohort_{side}.npz',ids=ids[keep],labels=y,shuffled=np.stack(perms),token_ids=retained)
@@ -167,7 +200,8 @@ def main():
                     all_rows.extend(dict(target=side,condition=condition,label_condition=kind,shuffle_index=shuffle,**r) for r in rows)
                 with (args.out_dir/f'nc_{side}.csv').open('w') as f:
                     writer=csv.DictWriter(f,fieldnames=all_rows[0].keys());writer.writeheader();writer.writerows(all_rows)
-            render(real,nulls,args.out_dir,side,int(keep.sum()),len(retained))
+            render(real,nulls,args.out_dir,side,int(keep.sum()),len(retained),
+                cohort=f'baseline C → {args.outcome_group} under {args.outcome_condition}' if args.outcome_group else 'baseline C recollapse cohort')
             info['status']='complete';save()
         summary['status']='COMPLETE';save()
     except Exception as exc:summary.update(status='FAILED',error=str(exc));save();raise

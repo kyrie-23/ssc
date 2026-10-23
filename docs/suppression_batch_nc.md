@@ -99,3 +99,48 @@ If fewer than two classes survive, the target is explicitly marked not estimable
 There are no uncertainty intervals for aggregate NC yet. Norm sensitivity of
 fourth-power CDNV remains a limitation; do not interpret a decrease alone as tighter
 classes. Output switching toward b is context-following, not factual correction.
+
+## 4. Exploratory split by post-suppression answer — CPU, no new inference
+
+Check class coverage first (does not load hidden-state arrays or run NC):
+
+```bash
+python scripts/plot_suppression_outcomes.py \
+  --batch_dir nc_out/suppression_batch_v1 \
+  --condition D_lambda_1 --min_per_class 2 --coverage_only \
+  --out_dir nc_out/suppression_outcome_coverage_v1
+```
+
+Then compute the same suite within each estimable subgroup:
+
+```bash
+python scripts/plot_suppression_outcomes.py \
+  --batch_dir nc_out/suppression_batch_v1 \
+  --condition D_lambda_1 --min_per_class 2 --n_shuffles 1 \
+  --out_dir nc_out/suppression_outcomes_v1
+```
+
+All inputs are baseline C. `switched` means the selected intervention's saved soft
+label is F_N, `stayed_collapsed` means C, and `other` means O (both/neither matches).
+Join responses by ID, verify baseline C, and keep the SAME subgroup IDs across every
+captured condition. Labels are read from saved batch outcomes, with no new matching
+convention. Other intervention/control curves use the subgroup defined by the selected
+condition, not subgroups reselected for each curve.
+
+Reports include raw subgroup sizes, complete per-token counts, retained counts and
+classes for a/b separately. Each class needs at least two members WITHIN the subgroup;
+each target needs at least two retained classes. Insufficient groups are explicitly
+marked not estimable; thresholds are not silently relaxed. Nothing is removed from
+the parent aggregate batch analysis. Coverage-only and full runs need different new
+output directories.
+
+The output contains subgroup dashboards/CSVs under `switched/`, `stayed_collapsed/`,
+and `other/` when estimable, plus `outcome_changes_a.png` and `outcome_changes_b.png`
+comparing treated-minus-baseline curves, and a top-level coverage summary. No checkpoint,
+fixed means bank, source context cache, or GPU run is needed.
+
+These are descriptive POST-treatment subgroups, not estimates of causal differences
+between populations. Token composition and class counts can differ between groups;
+delta curves do not remove that confound. Tiny class means, in-cohort NC4, a single
+shuffle and absence of uncertainty bands limit inference. If either subgroup lacks
+coverage, report that outcome rather than interpreting a missing curve as zero change.
