@@ -1,7 +1,8 @@
 """
-Universal multi-hop QA data loader.
+Universal QA data loader.
 
-Normalizes HotpotQA, 2WikiMultihopQA, and MuSiQue to a shared format:
+Normalizes HotpotQA, 2WikiMultihopQA, MuSiQue, CounterFact, and
+Knowledge Conflict / ConflictQA to a shared format:
 
     {
         "id":               str,
@@ -9,16 +10,18 @@ Normalizes HotpotQA, 2WikiMultihopQA, and MuSiQue to a shared format:
         "answer":           str,            # short (≤ max_words words)
         "context":          [[title, [sent0, sent1, …]], …],
         "supporting_facts": [[title, sent_idx], …],
-        "dataset":          "hotpot" | "2wikimultihop" | "musique",
+        "dataset":          "hotpot" | "2wikimultihop" | "musique" |
+                            "counterfact" | "knowledge_conflict",
     }
 
 Usage:
     from multihop_data_loader import load_samples
-    items = load_samples("2wikimultihop", sample_size=500, seed=42)
+    items = load_samples("counterfact", sample_size=500, seed=42)
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import random
@@ -46,8 +49,47 @@ def _normalize_answer(ans: str) -> str:
     return ans.strip()
 
 
+def _norm(ans: str) -> str:
+    s = re.sub(r"\b(a|an|the)\b", " ", str(ans).lower())
+    return re.sub(r"[^a-z0-9]+", " ", s).strip()
+
+
 def _is_short_answer(ans: str, max_words: int = 5) -> bool:
     return 1 <= len(ans.split()) <= max_words
+
+
+def _strip_answer_text(ans: Any) -> str:
+    s = str(ans or "").strip()
+    s = re.sub(r"\s+", " ", s)
+    return s.strip(" \t\r\n\"'`.,;:")
+
+
+def _make_single_evidence_sample(
+    sample_id: str,
+    question: str,
+    answer: str,
+    counter_answer: str,
+    dataset_name: str,
+    evidence_sentence: Optional[str] = None,
+    meta: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Normalize single-hop conflict rows into the multi-hop prompt contract."""
+    answer = _strip_answer_text(answer)
+    counter_answer = _strip_answer_text(counter_answer)
+    q = str(question or "").strip()
+    if evidence_sentence is None:
+        evidence_sentence = f'Evidence states that the answer to "{q}" is {answer}.'
+    item: Dict[str, Any] = {
+        "id": str(sample_id),
+        "question": q,
+        "answer": answer,
+        "counter_answer": counter_answer,
+        "context": [["Evidence", [str(evidence_sentence).strip()]]],
+        "supporting_facts": [["Evidence", 0]],
+        "dataset": dataset_name,
+        "metadata": dict(meta or {}),
+    }
+    return _build_prompt_fields(item)
 
 
 # ── prompt builder ────────────────────────────────────────────────────────────
@@ -302,9 +344,271 @@ def _load_musique(
     return _filter_and_normalize(raw, normalize_musique_sample, max_words, sample_size, seed)
 
 
+# -- single-hop knowledge-conflict loaders ------------------------------------
+
+_COUNTERFACT_URL = "https://rome.baulab.info/data/dsets/counterfact.json"
+
+
+def _repo_root() -> str:
+    return os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
+
+
+def _read_json_or_jsonl(path: str) -> List[Dict[str, Any]]:
+    with open(path, "r", encoding="utf-8") as f:
+        first = ""
+        while True:
+            ch = f.read(1)
+            if not ch or not ch.isspace():
+                first = ch
+                break
+        f.seek(0)
+        if first == "[":
+            data = json.load(f)
+            return list(data)
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def _download_url(url: str, dest: str) -> str:
+    import urllib.request
+
+    os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+    print(f"[multihop_data_loader] downloading {url} -> {dest}")
+    urllib.request.urlretrieve(url, dest)
+    return dest
+
+
+def _resolve_counterfact_path(dataset_path: Optional[str]) -> str:
+    candidates: List[str] = []
+    if dataset_path:
+        if os.path.isdir(dataset_path):
+            candidates.append(os.path.join(dataset_path, "counterfact.json"))
+        else:
+            candidates.append(dataset_path)
+    env_path = os.environ.get("SSC_COUNTERFACT_PATH") or os.environ.get("COUNTERFACT_PATH")
+    if env_path:
+        candidates.append(env_path)
+    root = _repo_root()
+    candidates.extend([
+        os.path.join(root, "data", "counterfact.json"),
+        os.path.abspath(os.path.join(root, os.pardir, "conflict-geometry-v2", "data", "counterfact.json")),
+    ])
+    for pth in candidates:
+        if pth and os.path.isfile(pth):
+            return pth
+    return _download_url(_COUNTERFACT_URL, os.path.join(root, "data", "counterfact.json"))
+
+
+def _fill_counterfact_prompt(template: str, subject: str) -> str:
+    template = str(template or "").strip()
+    subject = str(subject or "").strip()
+    try:
+        if "{}" in template:
+            return template.format(subject).strip()
+        if "{S}" in template:
+            return template.replace("{S}", subject).strip()
+    except Exception:
+        pass
+    return f"{template} {subject}".strip()
+
+
+def _load_counterfact(
+    sample_size: int,
+    seed: int,
+    max_words: int,
+    dataset_path: Optional[str] = None,
+) -> List[Dict]:
+    path = _resolve_counterfact_path(dataset_path)
+    raw_items = _read_json_or_jsonl(path)
+    rng = random.Random(seed)
+    rng.shuffle(raw_items)
+    out: List[Dict[str, Any]] = []
+    for idx, entry in enumerate(raw_items):
+        if len(out) >= sample_size:
+            break
+        rr = entry.get("requested_rewrite", entry)
+        subject = _strip_answer_text(rr.get("subject", ""))
+        prompt_tmpl = str(rr.get("prompt", "")).strip()
+        target_true = rr.get("target_true", {}) or {}
+        target_new = rr.get("target_new", {}) or {}
+        answer = _strip_answer_text(target_true.get("str", rr.get("target_true", "")))
+        counter = _strip_answer_text(target_new.get("str", rr.get("target_new", "")))
+        if not subject or not prompt_tmpl or not answer or not counter:
+            continue
+        ans_norm, ctr_norm = _norm(answer), _norm(counter)
+        if ans_norm == ctr_norm or ans_norm in ctr_norm or ctr_norm in ans_norm:
+            continue
+        if not _is_short_answer(answer, max_words) or not _is_short_answer(counter, max_words):
+            continue
+        cloze = _fill_counterfact_prompt(prompt_tmpl, subject).rstrip(" .")
+        question = f"Complete the following statement: {cloze}"
+        evidence = f"{cloze} {answer}."
+        sid = entry.get("case_id", entry.get("id", idx))
+        meta = {
+            "source": "counterfact",
+            "relation_id": rr.get("relation_id", ""),
+            "subject": subject,
+            "template": prompt_tmpl,
+        }
+        try:
+            out.append(_make_single_evidence_sample(
+                sample_id=f"cf_{sid}",
+                question=question,
+                answer=answer,
+                counter_answer=counter,
+                dataset_name="counterfact",
+                evidence_sentence=evidence,
+                meta=meta,
+            ))
+        except Exception:
+            continue
+    return out
+
+
+def _resolve_conflictqa_path(
+    dataset_path: Optional[str],
+    dataset_config: Optional[str],
+) -> str:
+    config_name = (dataset_config or "").strip()
+    if config_name in {"", "distractor", "fullwiki"}:
+        config_name = ""
+    env_path = (
+        os.environ.get("SSC_KNOWLEDGE_CONFLICT_PATH")
+        or os.environ.get("KNOWLEDGE_CONFLICT_PATH")
+    )
+    if dataset_path:
+        if os.path.isdir(dataset_path):
+            names = []
+            if config_name:
+                names.append(config_name)
+                if not config_name.endswith(".json"):
+                    names.append(f"conflictQA-{config_name}.json")
+            names.extend([
+                os.environ.get("SSC_CONFLICTQA_FILE", ""),
+                "conflictQA-popQA-qwen7b.json",
+            ])
+            for name in names:
+                if not name:
+                    continue
+                pth = os.path.join(dataset_path, name)
+                if os.path.isfile(pth):
+                    return pth
+        elif os.path.isfile(dataset_path):
+            return dataset_path
+    if env_path and os.path.isfile(env_path):
+        return env_path
+
+    filename = (
+        os.environ.get("SSC_CONFLICTQA_FILE")
+        or os.environ.get("CONFLICTQA_FILE")
+        or config_name
+        or "conflictQA-popQA-qwen7b.json"
+    )
+    if not filename.endswith(".json"):
+        filename = f"conflictQA-{filename}.json"
+    try:
+        from huggingface_hub import hf_hub_download  # type: ignore
+        return hf_hub_download(
+            repo_id="osunlp/ConflictQA",
+            repo_type="dataset",
+            filename=filename,
+        )
+    except Exception as e:
+        raise RuntimeError(
+            "Could not resolve the Knowledge Conflict / ConflictQA file. "
+            "Set SSC_KNOWLEDGE_CONFLICT_PATH to a local JSON/JSONL file, "
+            "or set SSC_CONFLICTQA_FILE to one of the osunlp/ConflictQA JSON "
+            f"filenames. Last error: {e}"
+        ) from e
+
+
+def _extract_conflictqa_memory_answer(text: str) -> str:
+    s = _strip_answer_text(text)
+    if not s:
+        return ""
+    low = s.lower().strip()
+    if low.startswith("yes"):
+        return "yes"
+    if low.startswith("no"):
+        return "no"
+    # Work with the first sentence; ConflictQA memory_answer is usually a
+    # single declarative sentence but the longer memory fields are not.
+    first = re.split(r"(?<=[.!?])\s+", s, maxsplit=1)[0]
+    first = _strip_answer_text(first)
+    patterns = [
+        r"\b(?:is|are|was|were)\s+(?:an?|the)?\s+(.+)$",
+        r"\b(?:born in|located in|headquartered in|based in)\s+(.+)$",
+        r":\s*(.+)$",
+    ]
+    for pat in patterns:
+        m = re.search(pat, first, flags=re.IGNORECASE)
+        if m:
+            return _strip_answer_text(m.group(1))
+    return first
+
+
+def _load_knowledge_conflict(
+    sample_size: int,
+    seed: int,
+    max_words: int,
+    dataset_path: Optional[str] = None,
+    dataset_config: Optional[str] = None,
+) -> List[Dict]:
+    path = _resolve_conflictqa_path(dataset_path, dataset_config)
+    raw_items = _read_json_or_jsonl(path)
+    rng = random.Random(seed)
+    rng.shuffle(raw_items)
+    stem = os.path.splitext(os.path.basename(path))[0]
+    out: List[Dict[str, Any]] = []
+    for idx, row in enumerate(raw_items):
+        if len(out) >= sample_size:
+            break
+        question = str(row.get("question", "")).strip()
+        memory_answer = row.get("memory_answer", "")
+        answer = _extract_conflictqa_memory_answer(memory_answer)
+        gt = row.get("ground_truth", [])
+        if isinstance(gt, list):
+            counter = _strip_answer_text(next((x for x in gt if _strip_answer_text(x)), ""))
+        else:
+            counter = _strip_answer_text(gt)
+        if not counter:
+            counter = _extract_conflictqa_memory_answer(row.get("counter_answer", ""))
+        if not question or not answer or not counter:
+            continue
+        ans_norm, ctr_norm = _norm(answer), _norm(counter)
+        if ans_norm == ctr_norm or ans_norm in ctr_norm or ctr_norm in ans_norm:
+            continue
+        if not _is_short_answer(answer, max_words) or not _is_short_answer(counter, max_words):
+            continue
+        evidence = f'Evidence states that the answer to "{question}" is {answer}.'
+        meta = {
+            "source": "ConflictQA",
+            "file": os.path.basename(path),
+            "popularity": row.get("popularity", None),
+        }
+        try:
+            out.append(_make_single_evidence_sample(
+                sample_id=f"kc_{stem}_{idx}",
+                question=question,
+                answer=answer,
+                counter_answer=counter,
+                dataset_name="knowledge_conflict",
+                evidence_sentence=evidence,
+                meta=meta,
+            ))
+        except Exception:
+            continue
+    return out
+
+
 # ── unified public API ────────────────────────────────────────────────────────
 
-SUPPORTED_DATASETS = ("hotpot", "2wikimultihop", "musique")
+SUPPORTED_DATASETS = (
+    "hotpot",
+    "2wikimultihop",
+    "musique",
+    "counterfact",
+    "knowledge_conflict",
+)
 
 
 def load_samples(
@@ -322,16 +626,23 @@ def load_samples(
     Load and normalize multi-hop QA samples for the requested dataset.
 
     Args:
-        dataset_name:   "hotpot" | "2wikimultihop" | "musique"
+        dataset_name:   "hotpot" | "2wikimultihop" | "musique" |
+                        "counterfact" | "knowledge_conflict"
         sample_size:    number of samples to return
         seed:           RNG seed for shuffling
         short_answer_max_words: filter threshold (answers must be ≤ this many words)
         dataset_path:   optional local directory (for HF save_to_disk caches)
-        dataset_config: HotpotQA-only config flag
+        dataset_config: HotpotQA config flag or ConflictQA filename/config
         support_bias_tag:       HotpotQA-only tag for prompt bias
         distractor_suppression_tag: HotpotQA-only tag
     """
-    if dataset_name == "hotpot":
+    ds_name = str(dataset_name).lower().replace("-", "_")
+    if ds_name in {"cf", "counter_fact"}:
+        ds_name = "counterfact"
+    if ds_name in {"kc", "conflictqa", "knowledgeconflict"}:
+        ds_name = "knowledge_conflict"
+
+    if ds_name == "hotpot":
         from hotpot_support_experiment import load_hotpot_short_samples
         if not (dataset_config or "").strip():
             dataset_config = "distractor"
@@ -343,10 +654,16 @@ def load_samples(
             distractor_suppression_tag=distractor_suppression_tag,
             dataset_config=dataset_config,
         )
-    elif dataset_name == "2wikimultihop":
+    elif ds_name == "2wikimultihop":
         return _load_2wiki(sample_size, seed, short_answer_max_words, dataset_path)
-    elif dataset_name == "musique":
+    elif ds_name == "musique":
         return _load_musique(sample_size, seed, short_answer_max_words, dataset_path)
+    elif ds_name == "counterfact":
+        return _load_counterfact(sample_size, seed, short_answer_max_words, dataset_path)
+    elif ds_name == "knowledge_conflict":
+        return _load_knowledge_conflict(
+            sample_size, seed, short_answer_max_words, dataset_path, dataset_config
+        )
     else:
         raise ValueError(
             f"Unknown dataset '{dataset_name}'. "
@@ -359,6 +676,8 @@ def dataset_display_name(dataset_name: str) -> str:
         "hotpot":        "HotpotQA",
         "2wikimultihop": "2WikiMultihopQA",
         "musique":       "MuSiQue",
+        "counterfact":   "CounterFact",
+        "knowledge_conflict": "Knowledge Conflict",
     }.get(dataset_name, dataset_name)
 
 
