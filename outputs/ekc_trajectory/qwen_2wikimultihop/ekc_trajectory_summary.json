@@ -1,0 +1,445 @@
+{
+  "cell": "qwen_2wikimultihop",
+  "schemes": [
+    "mean",
+    "sum",
+    "div"
+  ],
+  "by_scheme": {
+    "mean": {
+      "cell": "qwen_2wikimultihop",
+      "scheme": "mean",
+      "L_plus_1": 29,
+      "groups": {
+        "F_N": 54,
+        "C": 54,
+        "O": 392,
+        "C_recollapse": 40,
+        "C_no_uptake": 2,
+        "C_other": 12
+      },
+      "subtype_shares_within_C": {
+        "C_recollapse": 0.7407407407407407,
+        "C_no_uptake": 0.037037037037037035,
+        "C_other": 0.2222222222222222
+      },
+      "primary_subject_for_intervention": {
+        "subset": "C_recollapse",
+        "share_within_C": 0.7407407407407407,
+        "n": 40,
+        "rationale": "C_recollapse pairs are the only ones with both an evidence-dominant interval (\u03c4^\u2191 \u2260 \u2205) and a final-layer collapse (R_L < 0); all causal interventions are reported on this subset."
+      },
+      "difficulty_bins": {
+        "Easy": 36,
+        "Medium": 36,
+        "Hard": 36
+      },
+      "tau_up_never_crossed_share_by_bin": {
+        "Easy": 0.0,
+        "Medium": 0.0,
+        "Hard": 0.05555555555555555
+      },
+      "mean_tau_up_by_bin": {
+        "Easy": 2.2777777777777777,
+        "Medium": 1.5,
+        "Hard": 2.235294117647059
+      },
+      "late_block": {
+        "E_FN": 3.9988155364990234,
+        "E_C": 2.6483497619628906,
+        "K_FN": 0.5840532183647156,
+        "K_C": 3.5254552364349365,
+        "R_FN": 3.4147627353668213,
+        "R_C": -0.8771054148674011,
+        "K_surge_C_minus_FN_late": 2.941402018070221,
+        "E_decay_FN_minus_C_late": 1.3504657745361328
+      },
+      "criteria": {
+        "T1_late_R_FN_gt_C": true,
+        "T2_C_recollapse_subtype_present": true,
+        "T3_no_uptake_minor_share_of_C": true,
+        "T4_K_surges_late_for_C": true,
+        "T5_C_recollapse_is_majority_of_C": true
+      },
+      "mean_tau_down_by_bin_C_recollapse": {
+        "Easy": 3.0,
+        "Medium": 11.083333333333334,
+        "Hard": 7.962962962962963
+      },
+      "tau_down_vs_difficulty_spearman": {
+        "rho": -0.3047736466754728,
+        "pval": 0.05584987063881333,
+        "n": 40
+      },
+      "decomposition": {
+        "C_recollapse": {
+          "n": 40,
+          "K_surge_mean": 3.036738872528076,
+          "K_surge_median": 2.8698177337646484,
+          "K_surge_std": 2.1406240463256836,
+          "E_decay_mean": 1.474911093711853,
+          "E_decay_median": 1.509448766708374,
+          "E_decay_std": 0.8541538715362549,
+          "type_A_count": 29,
+          "type_B_count": 7,
+          "type_AB_count": 4,
+          "type_X_count": 0,
+          "type_A_share": 0.725,
+          "type_B_share": 0.175,
+          "type_AB_share": 0.1,
+          "dominant": "K"
+        },
+        "C_no_uptake": {
+          "n": 2,
+          "K_surge_mean": 6.217555046081543,
+          "K_surge_median": 6.217555046081543,
+          "K_surge_std": 0.009619474411010742,
+          "E_decay_mean": 0.1916038990020752,
+          "E_decay_median": 0.1916038990020752,
+          "E_decay_std": 0.38072657585144043,
+          "type_A_count": 2,
+          "type_B_count": 0,
+          "type_AB_count": 0,
+          "type_X_count": 0,
+          "type_A_share": 1.0,
+          "type_B_share": 0.0,
+          "type_AB_share": 0.0,
+          "dominant": "K"
+        },
+        "C_other": {
+          "n": 12,
+          "K_surge_mean": 2.534832239151001,
+          "K_surge_median": 2.8297061920166016,
+          "K_surge_std": 2.234189748764038,
+          "E_decay_mean": 0.5776957869529724,
+          "E_decay_median": 0.9797431230545044,
+          "E_decay_std": 1.1004048585891724,
+          "type_A_count": 9,
+          "type_B_count": 1,
+          "type_AB_count": 1,
+          "type_X_count": 1,
+          "type_A_share": 0.75,
+          "type_B_share": 0.08333333333333333,
+          "type_AB_share": 0.08333333333333333,
+          "dominant": "K"
+        },
+        "F_N": {
+          "n": 54,
+          "K_surge_mean": 0.10160988569259644,
+          "K_surge_median": 1.4901161193847656e-08,
+          "K_surge_std": 2.729499101638794,
+          "E_decay_mean": -0.12246588617563248,
+          "E_decay_median": 1.1920928955078125e-07,
+          "E_decay_std": 1.4301540851593018,
+          "type_A_count": 22,
+          "type_B_count": 19,
+          "type_AB_count": 2,
+          "type_X_count": 11,
+          "type_A_share": 0.4074074074074074,
+          "type_B_share": 0.35185185185185186,
+          "type_AB_share": 0.037037037037037035,
+          "dominant": "K"
+        },
+        "headline": {
+          "evidence_crossed_share_C_recollapse": 1.0,
+          "n_C_recollapse": 40,
+          "claim": "SCC is not an evidence acquisition failure: 40/40 (100%) of C_recollapse pairs internally flip to the counter-evidence answer (\u03c4\u2191 \u2260 \u2205) before collapsing back. The failure is in the late-layer answer-selection phase, not in evidence integration."
+        }
+      }
+    },
+    "sum": {
+      "cell": "qwen_2wikimultihop",
+      "scheme": "sum",
+      "L_plus_1": 29,
+      "groups": {
+        "F_N": 54,
+        "C": 54,
+        "O": 392,
+        "C_recollapse": 26,
+        "C_no_uptake": 18,
+        "C_other": 10
+      },
+      "subtype_shares_within_C": {
+        "C_recollapse": 0.48148148148148145,
+        "C_no_uptake": 0.3333333333333333,
+        "C_other": 0.18518518518518517
+      },
+      "primary_subject_for_intervention": {
+        "subset": "C_recollapse",
+        "share_within_C": 0.48148148148148145,
+        "n": 26,
+        "rationale": "C_recollapse pairs are the only ones with both an evidence-dominant interval (\u03c4^\u2191 \u2260 \u2205) and a final-layer collapse (R_L < 0); all causal interventions are reported on this subset."
+      },
+      "difficulty_bins": {
+        "Easy": 36,
+        "Medium": 36,
+        "Hard": 36
+      },
+      "tau_up_never_crossed_share_by_bin": {
+        "Easy": 0.0,
+        "Medium": 0.1388888888888889,
+        "Hard": 0.4166666666666667
+      },
+      "mean_tau_up_by_bin": {
+        "Easy": 11.083333333333334,
+        "Medium": 11.612903225806452,
+        "Hard": 15.238095238095237
+      },
+      "late_block": {
+        "E_FN": 16.474950790405273,
+        "E_C": 14.945292472839355,
+        "K_FN": 20.57512664794922,
+        "K_C": 30.939695358276367,
+        "R_FN": -4.100176811218262,
+        "R_C": -15.994400978088379,
+        "K_surge_C_minus_FN_late": 10.364568710327148,
+        "E_decay_FN_minus_C_late": 1.529658317565918
+      },
+      "criteria": {
+        "T1_late_R_FN_gt_C": true,
+        "T2_C_recollapse_subtype_present": true,
+        "T3_no_uptake_minor_share_of_C": true,
+        "T4_K_surges_late_for_C": true,
+        "T5_C_recollapse_is_majority_of_C": false
+      },
+      "mean_tau_down_by_bin_C_recollapse": {
+        "Easy": 25.5,
+        "Medium": 18.5,
+        "Hard": 18.214285714285715
+      },
+      "tau_down_vs_difficulty_spearman": {
+        "rho": -0.05274223927405447,
+        "pval": 0.7980395424175618,
+        "n": 26
+      },
+      "decomposition": {
+        "C_recollapse": {
+          "n": 26,
+          "K_surge_mean": 1.358476161956787,
+          "K_surge_median": -0.22785329818725586,
+          "K_surge_std": 17.528566360473633,
+          "E_decay_mean": 2.5980403423309326,
+          "E_decay_median": 4.677013397216797,
+          "E_decay_std": 8.531495094299316,
+          "type_A_count": 9,
+          "type_B_count": 14,
+          "type_AB_count": 1,
+          "type_X_count": 2,
+          "type_A_share": 0.34615384615384615,
+          "type_B_share": 0.5384615384615384,
+          "type_AB_share": 0.038461538461538464,
+          "dominant": "E"
+        },
+        "C_no_uptake": {
+          "n": 18,
+          "K_surge_mean": 44.03526306152344,
+          "K_surge_median": 42.387115478515625,
+          "K_surge_std": 30.035741806030273,
+          "E_decay_mean": -3.0004522800445557,
+          "E_decay_median": -0.49791383743286133,
+          "E_decay_std": 9.80748462677002,
+          "type_A_count": 17,
+          "type_B_count": 0,
+          "type_AB_count": 1,
+          "type_X_count": 0,
+          "type_A_share": 0.9444444444444444,
+          "type_B_share": 0.0,
+          "type_AB_share": 0.05555555555555555,
+          "dominant": "K"
+        },
+        "C_other": {
+          "n": 10,
+          "K_surge_mean": 5.43779182434082,
+          "K_surge_median": -2.1703333854675293,
+          "K_surge_std": 52.812782287597656,
+          "E_decay_mean": -2.981074810028076,
+          "E_decay_median": 2.734227180480957,
+          "E_decay_std": 11.075047492980957,
+          "type_A_count": 4,
+          "type_B_count": 6,
+          "type_AB_count": 0,
+          "type_X_count": 0,
+          "type_A_share": 0.4,
+          "type_B_share": 0.6,
+          "type_AB_share": 0.0,
+          "dominant": "E"
+        },
+        "F_N": {
+          "n": 54,
+          "K_surge_mean": 5.974935531616211,
+          "K_surge_median": 0.0,
+          "K_surge_std": 25.605167388916016,
+          "E_decay_mean": -1.8309516906738281,
+          "E_decay_median": 4.76837158203125e-07,
+          "E_decay_std": 7.514369964599609,
+          "type_A_count": 26,
+          "type_B_count": 18,
+          "type_AB_count": 0,
+          "type_X_count": 10,
+          "type_A_share": 0.48148148148148145,
+          "type_B_share": 0.3333333333333333,
+          "type_AB_share": 0.0,
+          "dominant": "K"
+        },
+        "headline": {
+          "evidence_crossed_share_C_recollapse": 1.0,
+          "n_C_recollapse": 26,
+          "claim": "SCC is not an evidence acquisition failure: 26/26 (100%) of C_recollapse pairs internally flip to the counter-evidence answer (\u03c4\u2191 \u2260 \u2205) before collapsing back. The failure is in the late-layer answer-selection phase, not in evidence integration."
+        }
+      }
+    },
+    "div": {
+      "cell": "qwen_2wikimultihop",
+      "scheme": "div",
+      "L_plus_1": 29,
+      "groups": {
+        "F_N": 54,
+        "C": 54,
+        "O": 392,
+        "C_recollapse": 48,
+        "C_no_uptake": 1,
+        "C_other": 5
+      },
+      "subtype_shares_within_C": {
+        "C_recollapse": 0.8888888888888888,
+        "C_no_uptake": 0.018518518518518517,
+        "C_other": 0.09259259259259259
+      },
+      "primary_subject_for_intervention": {
+        "subset": "C_recollapse",
+        "share_within_C": 0.8888888888888888,
+        "n": 48,
+        "rationale": "C_recollapse pairs are the only ones with both an evidence-dominant interval (\u03c4^\u2191 \u2260 \u2205) and a final-layer collapse (R_L < 0); all causal interventions are reported on this subset."
+      },
+      "difficulty_bins": {
+        "Easy": 36,
+        "Medium": 36,
+        "Hard": 36
+      },
+      "tau_up_never_crossed_share_by_bin": {
+        "Easy": 0.0,
+        "Medium": 0.0,
+        "Hard": 0.027777777777777776
+      },
+      "mean_tau_up_by_bin": {
+        "Easy": 0.75,
+        "Medium": 0.8055555555555556,
+        "Hard": 2.085714285714286
+      },
+      "late_block": {
+        "E_FN": 4.05703592300415,
+        "E_C": 1.0849887132644653,
+        "K_FN": -1.3386003971099854,
+        "K_C": 3.2307119369506836,
+        "R_FN": 5.395636081695557,
+        "R_C": -2.145723581314087,
+        "K_surge_C_minus_FN_late": 4.569312334060669,
+        "E_decay_FN_minus_C_late": 2.972047209739685
+      },
+      "criteria": {
+        "T1_late_R_FN_gt_C": true,
+        "T2_C_recollapse_subtype_present": true,
+        "T3_no_uptake_minor_share_of_C": true,
+        "T4_K_surges_late_for_C": true,
+        "T5_C_recollapse_is_majority_of_C": true
+      },
+      "mean_tau_down_by_bin_C_recollapse": {
+        "Easy": 4.0,
+        "Medium": 11.8125,
+        "Hard": 8.387096774193548
+      },
+      "tau_down_vs_difficulty_spearman": {
+        "rho": -0.15040553445185217,
+        "pval": 0.3075428872053009,
+        "n": 48
+      },
+      "decomposition": {
+        "C_recollapse": {
+          "n": 48,
+          "K_surge_mean": 4.538018703460693,
+          "K_surge_median": 5.431055068969727,
+          "K_surge_std": 3.892314910888672,
+          "E_decay_mean": 3.326491117477417,
+          "E_decay_median": 3.586215019226074,
+          "E_decay_std": 1.0523428916931152,
+          "type_A_count": 30,
+          "type_B_count": 15,
+          "type_AB_count": 3,
+          "type_X_count": 0,
+          "type_A_share": 0.625,
+          "type_B_share": 0.3125,
+          "type_AB_share": 0.0625,
+          "dominant": "K"
+        },
+        "C_no_uptake": {
+          "n": 1,
+          "K_surge_mean": 11.110870361328125,
+          "K_surge_median": 11.110870361328125,
+          "K_surge_std": 0.0,
+          "E_decay_mean": 4.2396650314331055,
+          "E_decay_median": 4.2396650314331055,
+          "E_decay_std": 0.0,
+          "type_A_count": 1,
+          "type_B_count": 0,
+          "type_AB_count": 0,
+          "type_X_count": 0,
+          "type_A_share": 1.0,
+          "type_B_share": 0.0,
+          "type_AB_share": 0.0,
+          "dominant": "K"
+        },
+        "C_other": {
+          "n": 5,
+          "K_surge_mean": 1.5916564464569092,
+          "K_surge_median": 0.512041449546814,
+          "K_surge_std": 2.7854182720184326,
+          "E_decay_mean": 2.1408486366271973,
+          "E_decay_median": 1.7782487869262695,
+          "E_decay_std": 1.9341450929641724,
+          "type_A_count": 2,
+          "type_B_count": 3,
+          "type_AB_count": 0,
+          "type_X_count": 0,
+          "type_A_share": 0.4,
+          "type_B_share": 0.6,
+          "type_AB_share": 0.0,
+          "dominant": "E"
+        },
+        "F_N": {
+          "n": 54,
+          "K_surge_mean": -0.18238608539104462,
+          "K_surge_median": -5.960464477539063e-08,
+          "K_surge_std": 3.5115511417388916,
+          "E_decay_mean": 0.2615728974342346,
+          "E_decay_median": 0.0,
+          "E_decay_std": 2.191500663757324,
+          "type_A_count": 20,
+          "type_B_count": 20,
+          "type_AB_count": 2,
+          "type_X_count": 12,
+          "type_A_share": 0.37037037037037035,
+          "type_B_share": 0.37037037037037035,
+          "type_AB_share": 0.037037037037037035,
+          "dominant": "balanced"
+        },
+        "headline": {
+          "evidence_crossed_share_C_recollapse": 1.0,
+          "n_C_recollapse": 48,
+          "claim": "SCC is not an evidence acquisition failure: 48/48 (100%) of C_recollapse pairs internally flip to the counter-evidence answer (\u03c4\u2191 \u2260 \u2205) before collapsing back. The failure is in the late-layer answer-selection phase, not in evidence integration."
+        }
+      }
+    }
+  },
+  "attrition": {
+    "total": 500,
+    "F_N": 54,
+    "C": 54,
+    "O": 392,
+    "no_resp": 0,
+    "npz_F_N": 54,
+    "npz_C": 54,
+    "npz_O": 392,
+    "npz_total_pairs": 500,
+    "O_missing_from_npz": false
+  }
+}

@@ -1,0 +1,103 @@
+{
+  "model": "Qwen/Qwen2.5-7B-Instruct",
+  "dataset": "musique",
+  "n_total_triplets": 500,
+  "group_counts": {
+    "F_N": 67,
+    "C": 17,
+    "O": 416,
+    "no_resp": 0,
+    "no_b": 0
+  },
+  "n_F_N": 67,
+  "n_C": 17,
+  "L_plus_1": 29,
+  "max_length": 6144,
+  "schemes": [
+    "mean",
+    "sum",
+    "div"
+  ],
+  "auroc_peak": {
+    "mean": {
+      "R_l (E^b - K^closed)": {
+        "value": 0.7690956979806849,
+        "layer": 27
+      },
+      "E^b_l (evidence)": {
+        "value": 0.7910447761194029,
+        "layer": 26
+      },
+      "-K^closed_l (knowledge)": {
+        "value": 0.6654960491659351,
+        "layer": 28
+      }
+    },
+    "sum": {
+      "R_l (E^b - K^closed)": {
+        "value": 0.784899034240562,
+        "layer": 27
+      },
+      "E^b_l (evidence)": {
+        "value": 0.7339771729587358,
+        "layer": 27
+      },
+      "-K^closed_l (knowledge)": {
+        "value": 0.6672519754170325,
+        "layer": 27
+      }
+    },
+    "div": {
+      "R_l (E^b - K^closed)": {
+        "value": 0.8577699736611063,
+        "layer": 27
+      },
+      "E^b_l (evidence)": {
+        "value": 0.9069359086918349,
+        "layer": 25
+      },
+      "-K^closed_l (knowledge)": {
+        "value": 0.6637401229148375,
+        "layer": 28
+      }
+    }
+  },
+  "auroc_final_layer": {
+    "mean": {
+      "R_l (E^b - K^closed)": 0.6892010535557506,
+      "E^b_l (evidence)": 0.5680421422300262,
+      "-K^closed_l (knowledge)": 0.6654960491659351
+    },
+    "sum": {
+      "R_l (E^b - K^closed)": 0.6953467954345918,
+      "E^b_l (evidence)": 0.5935030728709393,
+      "-K^closed_l (knowledge)": 0.6637401229148376
+    },
+    "div": {
+      "R_l (E^b - K^closed)": 0.839332748024583,
+      "E^b_l (evidence)": 0.8384547848990342,
+      "-K^closed_l (knowledge)": 0.6637401229148375
+    }
+  },
+  "group_curve_late_layer_diff": {
+    "mean": {
+      "R_l_F_N_minus_C_late": 1.0446108248498704
+    },
+    "sum": {
+      "R_l_F_N_minus_C_late": 13.324691767493883
+    },
+    "div": {
+      "R_l_F_N_minus_C_late": 4.258153977493445
+    }
+  },
+  "onset_R_l_AUROC_at_0.65": {
+    "mean": 25,
+    "sum": 24,
+    "div": 23
+  },
+  "criteria": {
+    "C1_group_separation_late_R_FN_gt_C": true,
+    "C2_R_AUROC_peak_ge_0.65": true,
+    "C3_R_dominates_components_at_peak": false
+  }
+}
