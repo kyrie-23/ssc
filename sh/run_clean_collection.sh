@@ -37,13 +37,14 @@ fi
 
 CAPTURE_ARGS=()
 TOKENIZER_ARGS=()
+if [[ "${RESUME:-0}" == 1 ]]; then CAPTURE_ARGS+=(--resume); fi
 if [[ -n "${MODEL_REVISION:-}" ]]; then
   CAPTURE_ARGS+=(--revision "$MODEL_REVISION")
   TOKENIZER_ARGS+=(--tokenizer_revision "$MODEL_REVISION")
 fi
 "$PY" scripts/capture_generation_states.py --prompts "$PROMPTS" \
   --model_name "$MODEL" --device "$DEVICE" --torch_dtype bfloat16 \
-  --capture_mode readout --max_input_tokens 4096 --max_new_tokens 32 --out_dir "$RUN" "${CAPTURE_ARGS[@]}"
+  --capture_mode readout --max_input_tokens "${MAX_INPUT_TOKENS:-4096}" --max_new_tokens 32 --out_dir "$RUN" "${CAPTURE_ARGS[@]}"
 
 "$PY" scripts/combine_prompt_readouts.py --run_dir "$RUN" --out_dir "$RUN/readouts"
 

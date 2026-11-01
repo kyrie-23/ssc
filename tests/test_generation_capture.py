@@ -10,7 +10,7 @@ import torch
 from transformers import Qwen2Config, Qwen2ForCausalLM
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'scripts'))
-from capture_generation_states import generate_and_capture
+from capture_generation_states import generate_and_capture,main as capture_main
 
 
 class TinyTokenizer:
@@ -35,6 +35,42 @@ class GenerationCaptureTests(unittest.TestCase):
             num_key_value_heads=2, max_position_embeddings=64,
             bos_token_id=1, eos_token_id=None, pad_token_id=0)).eval()
         self.tokenizer = TinyTokenizer()
+
+    def test_resume_preserves_completed_contexts_and_rejects_changed_prompts(self):
+        import shutil
+        self.tokenizer.pad_token_id=0
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);prompts=root/'prompts.jsonl';out=root/'run'
+            record=dict(id='sample',gold_a='Alpha',gold_b='Beta',
+                **{c:{'prompt':'test'} for c in ('s_minus','s_plus','s_null')})
+            prompts.write_text(json.dumps(record)+'\n')
+            argv=['capture','--prompts',str(prompts),'--out_dir',str(out),'--model_name','tiny',
+                  '--device','cpu','--torch_dtype','float32','--max_new_tokens','3','--max_input_tokens','4']
+            def invoke(extra):
+                with patch.object(sys,'argv',argv+extra),\
+                    patch('transformers.AutoTokenizer.from_pretrained',return_value=self.tokenizer),\
+                    patch('transformers.AutoModelForCausalLM.from_pretrained',return_value=self.model):capture_main()
+            with patch.object(sys,'argv',argv+['--max_input_tokens','3']),\
+                    patch('transformers.AutoTokenizer.from_pretrained',return_value=self.tokenizer),\
+                    patch('transformers.AutoModelForCausalLM.from_pretrained') as loader:
+                with self.assertRaisesRegex(ValueError,'Preflight'):capture_main()
+                loader.assert_not_called()
+                self.assertFalse(out.exists())
+            invoke([])
+            original=(out/'example_000000/s_minus/prompt_readout.npz').read_bytes()
+            shutil.rmtree(out/'example_000000/s_null')
+            status=json.loads((out/'run.json').read_text());status.update(status='FAILED',completed_contexts=2)
+            # Emulate the pre-resume script's metadata, which lacks the resume argument.
+            status['args'].pop('resume');(out/'run.json').write_text(json.dumps(status))
+            with patch('capture_generation_states.generate_and_capture',wraps=generate_and_capture) as generate:
+                invoke(['--resume','--max_input_tokens','8'])
+                self.assertEqual(generate.call_count,1)
+            self.assertEqual(original,(out/'example_000000/s_minus/prompt_readout.npz').read_bytes())
+            final=json.loads((out/'run.json').read_text())
+            self.assertEqual(final['status'],'COMPLETE');self.assertEqual(final['completed_contexts'],3)
+            self.assertEqual(len((out/'responses.jsonl').read_text().splitlines()),1)
+            prompts.write_text(json.dumps(dict(record,gold_b='Changed'))+'\n')
+            with self.assertRaisesRegex(ValueError,'Frozen prompts changed'):invoke(['--resume','--max_input_tokens','8'])
 
     def test_real_cached_generation_and_every_token_state(self):
         inputs = self.tokenizer('USER test ASSISTANT')

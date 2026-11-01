@@ -155,6 +155,21 @@ def generate_and_capture(model, tokenizer, prompt, out_dir, *, max_new_tokens=32
     return manifest
 
 
+def resume_manifest(folder, record, context, args):
+    """Reuse only complete captures with matching inputs and capture settings."""
+    manifest=json.loads((folder/'manifest.json').read_text())
+    expected=dict(status='COMPLETE',id=str(record['id']),context=context,
+        prompt=record[context]['prompt'],chat=args.format=='chat',max_new_tokens=args.max_new_tokens,
+        capture_mode=args.capture_mode,storage_dtype=args.storage_dtype)
+    for key,value in expected.items():
+        if manifest.get(key)!=value:raise ValueError(f'Cannot resume {folder}: mismatched/incomplete {key}')
+    with np.load(folder/'prompt_readout.npz',allow_pickle=False) as z:
+        h=z['H_'+context]
+        if z['ids'].tolist()!=[str(record['id'])] or h.ndim!=3 or h.shape[0]!=1 or not np.isfinite(h).all():
+            raise ValueError(f'Invalid saved readout: {folder}')
+    return manifest
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--prompts', type=Path, required=True, help='Frozen JSONL: id, gold_a, gold_b, s_minus/s_plus/s_null each containing prompt')
@@ -170,9 +185,19 @@ def main():
     p.add_argument('--max_new_tokens', type=int, default=32)
     p.add_argument('--max_input_tokens', type=int, default=4096)
     p.add_argument('--format', choices=('chat','raw'), default='chat')
+    p.add_argument('--resume',action='store_true',help='Reuse complete per-context captures; permit increasing max_input_tokens')
     args = p.parse_args()
+    previous=None
+    config={k:str(v) if isinstance(v,Path) else v for k,v in vars(args).items()}
     if args.out_dir.exists():
-        p.error('Choose a new output directory')
+        if not args.resume:p.error('Choose a new output directory or use --resume')
+        previous=json.loads((args.out_dir/'run.json').read_text())
+        if previous['inputs_sha256']!=digest(args.prompts):raise ValueError('Frozen prompts changed since capture')
+        for key in config:
+            if key in ('resume','device','prompts','out_dir','max_input_tokens'):continue
+            if previous['args'].get(key)!=config[key]:raise ValueError(f'Resume configuration differs: {key}')
+        if args.max_input_tokens<previous['args']['max_input_tokens']:raise ValueError('Resume cannot lower the prompt limit')
+    elif args.resume:p.error('--resume requires an existing run directory')
     records = load_records(args.prompts)
     if not records:
         p.error('No frozen prompts found')
@@ -185,31 +210,56 @@ def main():
                 p.error(f'Missing {context} prompt for {record["id"]}')
     from transformers import AutoModelForCausalLM, AutoTokenizer
     tokenizer = AutoTokenizer.from_pretrained(args.model_name, revision=args.revision)
+    # Check lengths before loading model weights so another long prompt cannot
+    # waste a partially completed GPU run. Never truncate or rebuild prompts.
+    for i,record in enumerate(records.values()):
+        for context in args.contexts:
+            folder=args.out_dir/f'example_{i:06d}'/context
+            if previous and folder.exists():continue
+            text=record[context]['prompt']
+            if args.format=='chat':
+                text=tokenizer.apply_chat_template([{'role':'user','content':text}],tokenize=False,add_generation_prompt=True)
+            length=tokenizer(text,add_special_tokens=args.format=='raw',return_tensors='pt')['input_ids'].shape[1]
+            if not 0<length<=args.max_input_tokens:
+                raise ValueError(f'Preflight: {record["id"]}/{context} has {length} tokens; limit {args.max_input_tokens}. No model loaded.')
     model = AutoModelForCausalLM.from_pretrained(args.model_name, revision=args.revision,
                                                 torch_dtype=getattr(torch,args.torch_dtype)).to(args.device)
+    if previous and previous.get('model_commit')!=getattr(model.config,'_commit_hash',None):
+        raise ValueError('Resume checkpoint revision differs')
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
-    args.out_dir.mkdir(parents=True)
-    run = dict(status='RUNNING', args={k: str(v) if isinstance(v, Path) else v for k,v in vars(args).items()},
+    args.out_dir.mkdir(parents=True,exist_ok=bool(previous))
+    run = dict(status='RUNNING', args=config,
                inputs_sha256=digest(args.prompts), script_sha256=digest(Path(__file__)),
                model_commit=getattr(model.config,'_commit_hash',None),
                torch_version=torch.__version__, completed_contexts=0)
+    if previous:
+        run['resume_history']=previous.get('resume_history',[])+[dict(
+            status=previous['status'],completed_contexts=previous['completed_contexts'],
+            max_input_tokens=previous['args']['max_input_tokens'],script_sha256=previous['script_sha256'])]
     (args.out_dir/'run.json').write_text(json.dumps(run, indent=2)+'\n')
     try:
-        with (args.out_dir/'responses.jsonl').open('w') as stream:
+        response_path=args.out_dir/'responses.resume.jsonl' if previous else args.out_dir/'responses.jsonl'
+        with response_path.open('w') as stream:
             for i, (sid, record) in enumerate(records.items()):
                 response = dict(id=sid, gold_a=record['gold_a'], gold_b=record['gold_b'])
                 for context in args.contexts:
-                    result = generate_and_capture(model, tokenizer, record[context]['prompt'],
-                        args.out_dir/f'example_{i:06d}'/context, max_new_tokens=args.max_new_tokens,
-                        max_input_tokens=args.max_input_tokens, context=context, example_id=sid,
-                        chat=args.format == 'chat', storage_dtype=args.storage_dtype,
-                        capture_mode=args.capture_mode)
+                    folder=args.out_dir/f'example_{i:06d}'/context
+                    if previous and folder.exists():
+                        result=resume_manifest(folder,record,context,args)
+                    else:
+                        print(f'Capturing {i+1}/{len(records)} {sid}/{context}',flush=True)
+                        result = generate_and_capture(model, tokenizer, record[context]['prompt'],
+                            folder, max_new_tokens=args.max_new_tokens,
+                            max_input_tokens=args.max_input_tokens, context=context, example_id=sid,
+                            chat=args.format == 'chat', storage_dtype=args.storage_dtype,
+                            capture_mode=args.capture_mode)
                     key = {'s_minus':'m','s_plus':'p','s_null':'s0'}[context]
                     response[key+'_response'] = result['response']
                     response[key+'_token_ids'] = result['generated_token_ids']
                     run['completed_contexts'] += 1
                 stream.write(json.dumps(response)+'\n'); stream.flush()
+        if previous:response_path.replace(args.out_dir/'responses.jsonl')
         run['status'] = 'COMPLETE'
     except Exception as exc:
         run.update(status='FAILED', error=f'{type(exc).__name__}: {exc}')
