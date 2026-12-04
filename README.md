@@ -99,7 +99,8 @@ export SSC_CONFLICTQA_FILE=conflictQA-popQA-qwen7b.json
 
 If you find this work useful, please cite:
 
-```@misc{jin2026knowingsayingcontextualevidence,
+```
+@misc{jin2026knowingsayingcontextualevidence,
       title={Knowing Without Saying: How Contextual Evidence Survives but Fails to Surface in Transformers}, 
       author={Ruochen Jin and Tianyu Pang and Chenxi Lin and Lei Hsiung and Jun Jie Ou Yang and Tao Wen and Yujun Yan and Yaoqing Yang},
       year={2026},
